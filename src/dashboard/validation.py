@@ -83,3 +83,68 @@ def _chart(rep: dict) -> None:
                       legend=dict(orientation="h", y=-0.25))
     st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False},
                     key=f"val_{rep.get('field')}")
+
+
+UNC_FILE = ROOT / "outputs" / "validation" / "uncertainty_skill.json"
+HYBRID_CARD = ROOT / "models" / "hybrid" / "ndvi_residual_card.json"
+
+
+def render_page() -> None:
+    """Validation & trials page: real-flight replay, forecast skill, honest uncertainty, on-farm trials."""
+    import io
+
+    import pandas as pd
+
+    from src.evaluation import trial
+
+    st.header("Validation & trials")
+    st.caption("How good is the twin, how honest is its uncertainty, and does it change yield and cost on real farms?")
+    render(expanded=True)
+
+    with st.expander("Forecast skill and honest uncertainty", icon=":material/insights:", expanded=True):
+        if not UNC_FILE.exists():
+            st.caption("Run `python research/13_uncertainty_and_skill.py` to fill this in.")
+        else:
+            r = json.loads(UNC_FILE.read_text(encoding="utf-8"))
+            st.caption("Simulated field with a hidden truth (3 seeds, 30 days): the twin forecasts 0-14 days ahead; "
+                       "'coverage' is how often the truth fell inside its 90% range (calibrated = 0.90).")
+            rows = [{"Layer": layer, "Days ahead": x["horizon_days"], "Twin RMSE": x["rmse"],
+                     "No-change RMSE": x["persistence_rmse"], "CRPS": x["crps"],
+                     "90% range holds truth": x["coverage"]["90%"]}
+                    for layer, xs in r["osse"].items() for x in xs]
+            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+            if r.get("real_flights"):
+                rf = r["real_flights"]
+                st.markdown(f"**Real flights** ({rf['samples']:,} cells): NDVI forecast RMSE {rf['rmse']:.3f}, "
+                            f"bias {rf['bias']:+.3f}; the 90% range held the measurement "
+                            f"{rf['coverage']['90%'] * 100:.0f}% of the time.")
+        if HYBRID_CARD.exists():
+            card = json.loads(HYBRID_CARD.read_text(encoding="utf-8"))
+            d = card.get("decision", {})
+            st.markdown(f"**Hybrid physics + ML correction:** {'adopted' if d.get('adopted') else 'not adopted'} "
+                        f"({d.get('best_model')}, {d.get('test', '').replace('_', ' ')}): {d.get('reason')}.")
+
+    with st.expander("On-farm trial: twin vs farmer practice", icon=":material/agriculture:", expanded=True):
+        st.caption("Randomised complete block design: each farm is a block with one twin-managed plot and one "
+                   "farmer-practice plot, assigned at random. Enter the season's results and analyse.")
+        c1, c2 = st.columns([1, 2])
+        n = c1.number_input("Farms (blocks)", 2, 40, 6, key="trial_n")
+        c1.download_button("Download a randomised plot plan", trial.template_csv([f"Farm{i + 1}" for i in range(int(n))],
+                                                                                 seed=int(n)),
+                           "trial_plan.csv", "text/csv", icon=":material/download:")
+        up = c2.file_uploader("Trial results CSV (from the plan, with outcomes filled in)", type=["csv"], key="trial_up")
+        if up is None and c2.button("Try with simulated results", key="trial_demo"):
+            st.session_state["trial_df"] = trial.simulate_trial(blocks=int(n), effect_t_ha=0.3, seed=1)
+        if up is not None:
+            st.session_state["trial_df"] = pd.read_csv(io.BytesIO(up.getvalue()))
+        df = st.session_state.get("trial_df")
+        if df is not None:
+            res = trial.analyse(df)
+            rows = [{"Outcome": o["label"], "Twin": o.get("twin_mean"), "Farmer": o.get("farmer_mean"),
+                     "Difference": o.get("difference"), "95% CI": o.get("ci95"),
+                     "p (paired t)": o.get("p_paired_t"), "Significant": o.get("significant"),
+                     "Twin better": o.get("twin_better"), "Farms for 80% power": o.get("blocks_for_80pct_power")}
+                    for o in res["outcomes"].values()]
+            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+            st.caption(f"{res['blocks']} farms. A difference is shown as significant at p < 0.05; the permutation "
+                       "test gives the same answer without assuming normal errors.")

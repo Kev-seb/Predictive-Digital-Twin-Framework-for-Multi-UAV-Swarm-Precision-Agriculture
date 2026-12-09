@@ -73,6 +73,7 @@ NAV: list[tuple[str, list[Page]]] = [
         Page("reconstruction", "3D reconstruction", ":material/view_in_ar:", 8, "UAV photogrammetry and 3D field"),
         Page("satellite", "Satellite analytics", ":material/satellite_alt:", 9, "Sentinel-2 field monitoring"),
         Page("landsat", "Landsat history", ":material/history:", 10, "Decades of field history"),
+        Page("validation", "Validation & trials", ":material/verified:", None, "Forecast skill, uncertainty, on-farm trials"),
     ]),
 ]
 WORKFLOW_KEYS = [p.key for p in WORKFLOW]

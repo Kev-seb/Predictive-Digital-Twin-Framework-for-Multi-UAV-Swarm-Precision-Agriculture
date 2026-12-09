@@ -830,6 +830,9 @@ if PAGE == "leafcheck":
 if PAGE == "fielddata":
     from src.dashboard import field_data
     field_data.render()
+if PAGE == "validation":
+    from src.dashboard import validation as _val
+    _val.render_page()
 
 
 # ══════════════════════════════════════════════════════════════
