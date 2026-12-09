@@ -197,8 +197,9 @@ def test_hism_mode_writes_custom_data_and_maps_grid(fake_unreal, api):
         assert far.z == pytest.approx(50.0 + 10.0 * 60.0)                     # 300 cm cells = 60 cm per metre
         _demo(api)
         assert _pump_until(unreal, live, lambda: "Demo finished" in live.caption.text_render.text)
-        assert twin_comp.num_custom_data_floats == 6 and len(twin_comp.custom) == 400
-        assert all(len(v) == 6 for v in twin_comp.custom.values()) and twin_comp.dirty_marks > 0
+        assert twin_comp.num_custom_data_floats == 7 and len(twin_comp.custom) == 400
+        assert all(len(v) == 7 for v in twin_comp.custom.values()) and twin_comp.dirty_marks > 0
+        assert all(v[6] == 0.0 for v in twin_comp.custom.values())          # no DSM loaded: height from NDVI
         assert len(real_comp.custom) == 400
         assert all(v[2] == 0.0 for v in real_comp.custom.values())            # reality has no uncertainty
         assert any(v[2] > 0.0 for v in twin_comp.custom.values())             # the twin does

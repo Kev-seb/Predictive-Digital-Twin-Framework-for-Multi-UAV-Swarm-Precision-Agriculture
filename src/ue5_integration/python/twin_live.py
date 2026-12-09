@@ -307,9 +307,16 @@ class BlocksField:
             return unreal.Vector(k, k, k * height)
         return unreal.Vector(CELL_CM / 105.0, CELL_CM / 105.0, height)
 
-    def apply(self, ndvi, stress, fungus, std):
+    def apply(self, ndvi, stress, fungus, std, heights=None):
+        """heights: measured canopy height (m) per cell from a photogrammetry DSM; else grown from NDVI."""
         for i, (actor, mid, loc) in enumerate(self.cells):
-            if self.crop:
+            if heights:                          # 0.9 m rice ~ the size an NDVI 0.85 cell is drawn at
+                h = max(0.0, heights[i])
+                height = (0.1 + 1.2 * h) if self.crop else (0.15 + 1.5 * h)
+                actor.set_actor_scale3d(self._scale(height))
+                if not self.crop:
+                    actor.set_actor_location(unreal.Vector(loc.x, loc.y, loc.z + height * 50.0), False, True)
+            elif self.crop:
                 height = 0.25 + 1.0 * max(0.0, ndvi[i])
                 actor.set_actor_scale3d(self._scale(height))     # pivot at the base: stays on the ground
             else:
@@ -342,10 +349,10 @@ class HismField:
     def __init__(self, comp):
         self.comp = comp
         try:
-            if comp.get_editor_property("num_custom_data_floats") < 6:
-                comp.set_num_custom_data_floats(6)
+            if comp.get_editor_property("num_custom_data_floats") < 7:
+                comp.set_num_custom_data_floats(7)
         except Exception:
-            comp.set_editor_property("num_custom_data_floats", 6)
+            comp.set_editor_property("num_custom_data_floats", 7)
         c00, c0n, cn0 = (self._center(0), self._center(GRID - 1), self._center((GRID - 1) * GRID))
         self.col_axis = (c0n - c00) * (1.0 / (GRID - 1))
         self.row_axis = (cn0 - c00) * (1.0 / (GRID - 1))
@@ -358,18 +365,21 @@ class HismField:
             res = next(x for x in res if isinstance(x, unreal.Transform))
         return res.translation
 
-    def apply(self, ndvi, stress, fungus, std, moisture=None, anomalies=()):
+    def apply(self, ndvi, stress, fungus, std, moisture=None, anomalies=(), heights=None):
+        # custom data: 0 NDVI, 1 stress, 2 uncertainty, 3 moisture, 4 fungus, 5 anomaly,
+        # 6 measured canopy height in m (0 = not measured: the material keeps its NDVI-driven height)
         anomalies = set(anomalies)
         n = min(self.comp.get_instance_count(), len(ndvi))
         for i in range(n):
             vals = [ndvi[i], stress[i], std[i] if std else 0.0,
-                    moisture[i] if moisture else 0.0, fungus[i], 1.0 if i in anomalies else 0.0]
+                    moisture[i] if moisture else 0.0, fungus[i], 1.0 if i in anomalies else 0.0,
+                    heights[i] if heights else 0.0]
             last = i == n - 1
             if hasattr(self.comp, "set_custom_data"):
                 self.comp.set_custom_data(i, vals, last)
             else:
                 for k, v in enumerate(vals):
-                    self.comp.set_custom_data_value(i, k, v, last and k == 5)
+                    self.comp.set_custom_data_value(i, k, v, last and k == 6)
 
     def size_cm(self):
         return self.col_axis.length() * GRID
@@ -572,9 +582,10 @@ class TwinLive:
     def _apply_field(self, f):
         if isinstance(self.twin_field, HismField):
             self.twin_field.apply(f["ndvi"], f["stress"], f["fungus"], f.get("stress_std"),
-                                  f.get("moisture"), f.get("anomalies", ()))
+                                  f.get("moisture"), f.get("anomalies", ()), f.get("canopy_height_m"))
         else:
-            self.twin_field.apply(f["ndvi"], f["stress"], f["fungus"], f.get("stress_std"))
+            self.twin_field.apply(f["ndvi"], f["stress"], f["fungus"], f.get("stress_std"),
+                                  f.get("canopy_height_m"))
         if self.forecast_field is not None and f.get("forecast_stress"):
             if isinstance(self.forecast_field, HismField):
                 self.forecast_field.apply(f["forecast_ndvi"], f["forecast_stress"], f["forecast_fungus"],

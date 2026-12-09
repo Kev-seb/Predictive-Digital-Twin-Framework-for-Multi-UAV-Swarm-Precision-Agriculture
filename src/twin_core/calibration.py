@@ -150,10 +150,19 @@ def fit_ndvi_curve(points: Sequence[Tuple[float, float]], p: PaddyParams) -> Tup
     pts = np.array([(g, n) for g, n in points if n is not None and np.isfinite(n)], dtype=float)
     if len(pts) < 4:
         return p, {"fitted": False, "reason": f"need >= 4 NDVI flights, have {len(pts)}"}
-    names = ("ndvi_min", "ndvi_max", "ndvi_rise_mid_gdd", "ndvi_rise_width_gdd", "ndvi_mature")
+    names = ["ndvi_min", "ndvi_max", "ndvi_rise_mid_gdd", "ndvi_rise_width_gdd", "ndvi_mature"]
+    lo = [0.0, 0.4, 100.0, 40.0, 0.1]
+    hi = [0.6, 0.98, 1500.0, 500.0, 0.8]
+    held = []
+    if pts[:, 0].min() > 300.0:
+        # No flight before the canopy rise: the starting NDVI is not identifiable from the data (the fit
+        # would trade it against the rise timing). Hold it at the transplanting value (water background).
+        held.append("ndvi_min")
+        i = names.index("ndvi_min")
+        for a in (names, lo, hi):
+            a.pop(i)
     x0 = np.array([getattr(p, n) for n in names])
-    lo = np.array([0.0, 0.4, 100.0, 40.0, 0.1])
-    hi = np.array([0.6, 0.98, 1500.0, 500.0, 0.8])
+    lo, hi = np.array(lo), np.array(hi)
 
     def resid(x):
         q = replace(p, **dict(zip(names, x)))
@@ -162,7 +171,7 @@ def fit_ndvi_curve(points: Sequence[Tuple[float, float]], p: PaddyParams) -> Tup
     sol = least_squares(resid, np.clip(x0, lo, hi), bounds=(lo, hi))
     fitted = replace(p, **{n: round(float(v), 4) for n, v in zip(names, sol.x)})
     r = resid(sol.x)
-    return fitted, {"fitted": True, "n_points": int(len(pts)),
+    return fitted, {"fitted": True, "n_points": int(len(pts)), "held": held,
                     "rmse": round(float(np.sqrt(np.mean(r ** 2))), 4),
                     "params": {n: round(float(v), 4) for n, v in zip(names, sol.x)}}
 

@@ -78,23 +78,35 @@ from typing import Any, Dict, List, Literal, Optional
 
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from src.config.config import settings
 from src.twin_core import LAYERS, DigitalTwin, FieldGrid
-from src.twin_core.ingest import ingest_multispectral, ingest_rgb_result
-from src.twin_core.swarm import Fleet, allocate, tasks_from_twin
+from src.twin_core.ingest import bands_to_layers, ingest_multispectral, ingest_rgb_result
+from src.twin_core.swarm import Assignment, Fleet, allocate, sortie_groups, tasks_from_twin
+from src.twin_core import ground_truth as gt
+from src.twin_core import sentinel2 as s2
+from src.twin_core import disease_risk
+from src.twin_core import water
+from src.twin_core import season
+from src.twin_core import as_applied
+from src.twin_core import region as rg
+from src.twin_core.decisions import scouting_targets, spray_options, zone_risk
 from src.twin_core import mavlink_mission as mm
 from src.twin_core.virtual_field import VirtualField, serpentine_waypoints
-from src.twin_core.weather_feed import get_weather, synthetic_weather
+from src.twin_core.weather_feed import get_ensemble, get_weather, synthetic_weather
 
 FORECAST_DAYS = 7
 BLANKET_DOSE_L_PER_HA = 25.0      # conventional whole-field fungicide spraying, per application
 
 
 def expected_harvest_t_ha(twin: DigitalTwin, state=None) -> float:
+    return float(harvest_map_t_ha(twin, state).mean())
+
+
+def harvest_map_t_ha(twin: DigitalTwin, state=None) -> np.ndarray:
     """
     Expected paddy harvest (t/ha) if the crop keeps its current relative
     health to maturity: each cell's NDVI relative to the stage's NDVI
@@ -115,7 +127,7 @@ def expected_harvest_t_ha(twin: DigitalTwin, state=None) -> float:
     equiv = np.clip(ndvi / pot, 0.0, 1.0) * peak
     pred = CropYieldPredictor("Paddy Rice")
     biomass = pred.estimate_biomass(equiv, equiv, "Mature")
-    return float(pred.predict_yield(biomass, st.mean["stress"], {}, "Mature").mean())
+    return np.asarray(pred.predict_yield(biomass, st.mean["stress"], {}, "Mature"), dtype=np.float64)
 
 WeatherSource = Literal["manual", "synthetic", "openmeteo", "auto"]
 
@@ -180,11 +192,35 @@ class SimReset(BaseModel):
     outbreaks: Optional[List[Dict[str, float]]] = Field(
         None, description="[{row, col, radius, load}] in twin grid cells; default = one hidden outbreak")
     reset_twin: bool = True
+    simulated: bool = Field(False, description="Ignore an uploaded field and build a random virtual field")
+
+
+class FieldFromImage(BaseModel):
+    name: str = "Uploaded field"
+    bands: Dict[str, List[List[Optional[float]]]] = Field(
+        ..., description="green, red, red_edge, nir reflectance (0-1), any resolution; resampled onto the twin grid")
+    center_lat: Optional[float] = Field(None, ge=-90, le=90)
+    center_lon: Optional[float] = Field(None, ge=-180, le=180)
+    width_m: Optional[float] = Field(None, gt=0, description="ground width of the image (from its georeference)")
+    height_m: Optional[float] = Field(None, gt=0, description="ground height of the image")
+    growth_stage: Optional[str] = None
+    mode: Literal["new", "update"] = Field(
+        "new", description="'new' field, or 'update': a new flight of the loaded field, assimilated by the twin")
+
+
+class RegionFieldIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    lat: float = Field(..., ge=-90, le=90)
+    lon: float = Field(..., ge=-180, le=180)
+    area_ha: float = Field(1.0, gt=0, le=1000)
+    severity: Optional[float] = Field(None, ge=0, le=1, description="fraction of the crop with lesions; None = unknown")
+    disease: Literal["blast", "brown_spot", "sheath_blight"] = "blast"
 
 
 class SimAdvance(BaseModel):
     days:           int = Field(1, ge=1, le=60)
-    weather_source: Literal["synthetic", "openmeteo", "auto"] = "synthetic"
+    weather_source: Optional[Literal["synthetic", "openmeteo", "auto"]] = Field(
+        None, description="default: the real forecast for an uploaded field ('auto'), synthetic otherwise")
     interventions:  List[Intervention] = []
 
 
@@ -203,6 +239,12 @@ class MissionRequest(BaseModel):
     dose_l_per_ha:    float = Field(25.0, gt=0.0, le=200.0)
     zones:            Optional[List[int]] = None
     include_track:    bool = False
+    adaptive: bool = Field(False, description="scout only the zones where the twin is unsure "
+                                              "whether the spray threshold is crossed")
+    wind_m_s: Optional[float] = Field(None, ge=0.0, le=40.0,
+                                      description="planning wind; None = the forecast for tomorrow")
+    refills: bool = Field(False, description="allow landing to refill / swap batteries (planning and "
+                                             "mission files only; the in-process flight is one sortie)")
     backend: Literal["physics", "mavlink"] = Field(
         "physics", description="physics = in-process 6-DOF fleet; mavlink = upload and fly over MAVLink "
                                "(UAV_TWIN_MAVLINK_MODE: emulated vehicles or ArduPilot SITL)")
@@ -262,6 +304,68 @@ class WhatIfRequest(BaseModel):
     interventions: List[Intervention] = []
 
 
+class SprayDecisionRequest(BaseModel):
+    zones:             Optional[List[int]] = None
+    fungus_threshold:  float = Field(0.2, ge=0.0, le=1.0)
+    min_infected_frac: float = Field(0.1, gt=0.0, le=1.0)
+    delays:            List[int] = Field([0, 2], description="days to wait before spraying (0 = tomorrow)")
+    horizon_days:      int = Field(21, ge=3, le=60)
+    samples:           int = Field(8, ge=2, le=32)
+    product_l_ha:      float = Field(1.0, gt=0.0, le=10.0, description="formulated fungicide, L/ha")
+    weather_source:    Optional[WeatherSource] = None
+    ensemble:          bool = Field(True, description="pair each draw with an ensemble weather member")
+    risk:              Literal["neutral", "averse"] = Field(
+        "neutral", description="neutral = best expected gain; averse = best mean of the worst 20% (CVaR-20)")
+
+
+class GroundTruthRow(BaseModel):
+    kind:    str = Field(..., description="spad, leaf_n_pct, disease_ses, water_depth_cm, soil_vwc_pct, yield_t_ha")
+    value:   float
+    lat:     Optional[float] = None
+    lon:     Optional[float] = None
+    zone_id: Optional[int] = None
+    date:    Optional[str] = None
+    note:    Optional[str] = None
+
+
+class GroundTruthBatch(BaseModel):
+    rows: List[GroundTruthRow]
+
+
+class SensorRegister(BaseModel):
+    sensor_id: str = Field(..., min_length=1, max_length=64)
+    kind:      Literal["water_depth_cm", "soil_vwc_pct"]
+    lat:       Optional[float] = None
+    lon:       Optional[float] = None
+    zone_id:   Optional[int] = None
+
+
+class SensorReading(BaseModel):
+    sensor_id: str
+    value:     float
+    timestamp: Optional[float] = Field(None, description="unix seconds; default now")
+
+
+class Sentinel2Request(BaseModel):
+    days_back: int = Field(20, ge=1, le=90)
+    max_cloud: float = Field(60.0, ge=0.0, le=100.0, description="scene cloud cover limit, %")
+    min_clear: float = Field(0.5, gt=0.0, le=1.0, description="share of the field that must be cloud-free")
+
+
+class IrrigationRequest(BaseModel):
+    horizon_days:  int = Field(21, ge=3, le=60)
+    threshold_cm:  float = Field(-15.0, ge=-40.0, le=0.0, description="AWD re-flood level (field water tube)")
+    pump_rs_per_ha_mm: float = Field(20.0, ge=0.0, le=500.0)
+    weather_source: Optional[WeatherSource] = None
+
+
+class SeasonPlanRequest(BaseModel):
+    max_weeks:        int = Field(12, ge=1, le=26)
+    samples:          int = Field(3, ge=1, le=8)
+    fungus_threshold: float = Field(0.2, ge=0.0, le=1.0)
+    weather_source:   Optional[WeatherSource] = None
+
+
 class StageRequest(BaseModel):
     growth_stage: str
 
@@ -293,7 +397,7 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
                            "fleet": None, "pending_interventions": [], "field_listeners": set(),
                            "last_track": None, "mavlink": None,
                            "demo": {"task": None, "phase": "idle", "text": "", "day": 0, "error": None},
-                           "metrics": None}
+                           "metrics": None, "user_field": None}
 
     def get_twin() -> DigitalTwin:
         if ctx["twin"] is None:
@@ -342,17 +446,34 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
             ctx["mavlink"] = emu
         return dict(emu.connections)
 
-    def plan_mission(kind: str, req: "MissionRequest"):
+    def plan_mission(kind: str, req: "MissionRequest", flying: bool = False):
         fleet, twin = get_fleet(), get_twin()
         if req.zones:
             bad = [z for z in req.zones if z not in twin.zone_names]
             if bad:
                 raise HTTPException(400, f"Unknown zone_id(s) {bad}. Valid: {sorted(twin.zone_names)}")
+        zones = req.zones
+        if kind == "scout" and req.adaptive and not zones:
+            zones = scouting_targets(twin, req.fungus_threshold) or None
         tasks = tasks_from_twin(twin, kind, fleet.frame, fleet.spec,
                                 fungus_threshold=req.fungus_threshold,
-                                dose_l_per_ha=req.dose_l_per_ha, zones=req.zones,
+                                dose_l_per_ha=req.dose_l_per_ha, zones=zones,
                                 min_infected_frac=req.min_infected_frac)
-        return tasks, allocate(tasks, fleet.drone_info())
+        wind = req.wind_m_s
+        if wind is None:
+            wind = 0.0 if flying else planning_wind()   # the in-process flight has no wind
+        return tasks, allocate(tasks, fleet.drone_info(), wind_m_s=wind,
+                               refills=req.refills and not flying)
+
+    def planning_wind() -> float:
+        """Tomorrow's forecast wind (m/s) for a real field; calm for the simulated one."""
+        if not ctx.get("user_field"):
+            return 0.0
+        try:
+            w, _ = forecast("auto", 1, get_twin().state.sim_day + 1)
+            return float(w[0].get("wind_speed", 0.0)) / 3.6
+        except Exception:
+            return 0.0
 
     def forecast(source: str, days: int, start_day: int) -> tuple:
         lat, lon = get_twin().state.grid.center_latlon()
@@ -411,9 +532,21 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
                 "zone": zones[np.ix_(r_idx, c_idx)].ravel().astype(int).tolist(),
                 "anomalies": anomalies,
                 "pending_sprays": [p["zone_id"] for p in ctx["pending_interventions"]],
+                **canopy_layer(twin, flat),
                 **truth_layers(flat),
                 **forecast_layers(flat),
             }
+
+    def canopy_layer(twin, flat) -> Dict[str, Any]:
+        """Measured canopy height (m) from a photogrammetry DSM, for the 3D scene; absent = use NDVI."""
+        ch = ctx.get("canopy_height")
+        if not ch or ch["twin"] is not twin:
+            return {}
+        a = ch["grid"]
+        r_idx = (np.arange(UE5_GRID) * a.shape[0] // UE5_GRID) + a.shape[0] // (2 * UE5_GRID)
+        c_idx = (np.arange(UE5_GRID) * a.shape[1] // UE5_GRID) + a.shape[1] // (2 * UE5_GRID)
+        return {"canopy_height_m": flat(a[np.ix_(r_idx, c_idx)]),
+                "lodging": flat(ch["lodging"][np.ix_(r_idx, c_idx)].astype(float))}
 
     def new_metrics() -> Dict[str, Any]:
         return {"scout_missions": 0, "spray_missions": 0, "flight_s": 0.0, "fungicide_kg": 0.0,
@@ -480,7 +613,11 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
         if cached is not None and cached["version"] == version:
             return cached
         twin = get_twin()
-        weather = synthetic_weather(FORECAST_DAYS, start_day=twin.state.sim_day + 1)
+        if ctx.get("user_field"):          # an uploaded field: forecast with its real weather (synthetic offline)
+            lat, lon = twin.state.grid.center_latlon()
+            weather, _ = get_weather(lat, lon, FORECAST_DAYS, source="auto", start_day=twin.state.sim_day + 1)
+        else:
+            weather = synthetic_weather(FORECAST_DAYS, start_day=twin.state.sim_day + 1)
         fleet = get_fleet()
         spray_tasks = tasks_from_twin(twin, "spray", fleet.frame, fleet.spec, fungus_threshold=0.15)
         plan = [{"day": 1, "zone_id": t.zone_id, "type": "Fungicide Spray"} for t in spray_tasks]
@@ -766,6 +903,9 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
 
     @app.post("/sim/reset", summary="Create a new hidden virtual field")
     def sim_reset(req: SimReset):
+        if ctx.get("user_field") and not req.simulated:
+            # An uploaded field is loaded: start again from it (the demo story hides one outbreak in it).
+            return build_user_field(seed=req.seed, outbreaks=req.outbreaks, reset_twin=req.reset_twin)
         twin = get_twin()
         if req.reset_twin:
             twin.reset()
@@ -779,17 +919,204 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
                                       params=twin.params)
         return {"status": "ok", "seed": req.seed, "error": ctx["virtual"].twin_error(twin)}
 
+    # ============================================================
+    # USER FIELD (an uploaded multispectral image becomes the twin's field)
+    # ============================================================
+
+    def _resample_to_grid(arr: np.ndarray, shape) -> np.ndarray:
+        """Area-average a (H, W) array onto the twin grid; NaNs (no-data) are ignored."""
+        rows, cols = shape
+        h, w = arr.shape
+        ri = (np.arange(h) * rows // h)
+        ci = (np.arange(w) * cols // w)
+        valid = np.isfinite(arr)
+        s = np.zeros(shape, np.float64)
+        n = np.zeros(shape, np.float64)
+        np.add.at(s, (ri[:, None].repeat(w, 1)[valid], ci[None, :].repeat(h, 0)[valid]), arr[valid])
+        np.add.at(n, (ri[:, None].repeat(w, 1)[valid], ci[None, :].repeat(h, 0)[valid]), 1.0)
+        out = np.where(n > 0, s / np.maximum(n, 1), np.nan)
+        if np.isnan(out).any():                          # cells with no data at all: field mean
+            out = np.where(np.isnan(out), np.nanmean(out) if np.isfinite(out).any() else 0.0, out)
+        return out.astype(np.float32)
+
+    # What a drone image reliably says about the field: NDVI. Not "moisture": over a green rice canopy the
+    # image's NDWI (green/NIR) is strongly negative, which would read a flooded paddy as drying out. Not
+    # "nitrogen" either: the red-edge proxy (CIre / 5) is uncalibrated for these sensors and drove the
+    # forecast into false nitrogen deficiency. Both stay with the crop model until calibrated.
+    IMAGE_LAYERS = ("ndvi",)
+
+    def _assimilate_image(twin, layers: Dict[str, np.ndarray], source: str) -> None:
+        for name in IMAGE_LAYERS:
+            if name in layers:
+                twin.observe_grid(name, layers[name], source=source)
+
+    def build_user_field(seed: int = 42, outbreaks=None, reset_twin: bool = True) -> Dict[str, Any]:
+        """Rebuild the twin and the 'real' field from the stored upload.
+
+        REALITY = the field exactly as the image shows it (NDVI, moisture, nitrogen), evolving with the
+        crop model; outbreaks=[] adds no disease, None hides the default one (demo story).
+        TWIN    = its prior, then the image assimilated as a multispectral survey, so it starts close
+        to the real field with honest uncertainty, and drone scouting refines it from there.
+        """
+        uf = ctx["user_field"]
+        twin = get_twin()
+        layers = uf["layers"]
+        if reset_twin:
+            twin.reset()
+            _assimilate_image(twin, layers, source=f"upload:{uf['name']}")
+            ctx["anomalies"].clear()
+            ctx["ue5_snapshot"] = ue5_grids()
+        ctx["pending_interventions"] = []
+        ctx["metrics"] = new_metrics()
+        vf = VirtualField(twin.state.grid, seed=seed, outbreaks=[], dry_patch={},
+                          propagation_model=twin.propagation_model, zone_layout=twin.zone_layout,
+                          crop_model=twin.crop_model, params=twin.params)
+        m = vf.truth.state.mean
+        for name in IMAGE_LAYERS:
+            if name in layers and name in m:
+                m[name] = np.clip(layers[name], -1.0 if name == "ndvi" else 0.0, 1.0).astype(np.float32)
+        g = twin.state.grid
+        if outbreaks is None:      # demo / reset story: one disease patch the twin has not been told about
+            outbreaks = [{"row": g.rows * 0.3, "col": g.cols * 0.65, "radius": g.rows * 0.12, "load": 0.55}]
+        for ob in outbreaks:
+            vf.inject_outbreak(ob["row"], ob["col"], radius_cells=ob.get("radius", 3.0), load=ob.get("load", 0.5))
+        vf.truth._refresh_stress()
+        for name in LAYERS:
+            vf.truth.state.var[name][:] = 0.0
+        ctx["virtual"] = vf
+        ctx["field_version"] = ctx.get("field_version", 0) + 1
+        return {"status": "ok", "source": "upload", "name": uf["name"], "seed": seed,
+                "error": vf.twin_error(twin)}
+
+    @app.post("/field/from-image", summary="Make an uploaded multispectral image the twin's field")
+    def field_from_image(req: FieldFromImage):
+        need = ("green", "red", "red_edge", "nir")
+        missing = [b for b in need if b not in req.bands]
+        if missing:
+            raise HTTPException(400, f"Missing bands {missing}; expected {list(need)}")
+        twin = get_twin()
+        if req.mode == "update":
+            if not ctx.get("user_field"):
+                raise HTTPException(409, "No uploaded field to update: send it with mode 'new' first")
+            return field_update(req, need)
+        g0 = twin.state.grid
+        cell = settings.twin_cell_size_m
+        size_note = None
+        if req.width_m and req.height_m:
+            side = max(req.width_m, req.height_m)
+            if 40.0 <= side <= 3000.0:                    # a plausible field: the grid covers it exactly
+                cell = side / g0.rows
+            else:
+                size_note = (f"The image covers {req.width_m:.0f} x {req.height_m:.0f} m, so it is shown on the "
+                             f"default {g0.rows * settings.twin_cell_size_m:.0f} m grid.")
+        g = twin.state.grid
+        lat, lon = (req.center_lat, req.center_lon) if req.center_lat is not None and req.center_lon is not None \
+            else g.center_latlon()
+        grid = FieldGrid.centered_on(lat, lon, rows=g.rows, cols=g.cols, cell_size_m=cell)
+        if (round(grid.origin_lat, 7), round(grid.origin_lon, 7), round(grid.cell_size_m, 4)) != (
+                round(g.origin_lat, 7), round(g.origin_lon, 7), round(g.cell_size_m, 4)):
+            # Same number of cells, anchored on (and sized to) the real field: a fresh twin, fleet and pads.
+            # It keeps the old twin's storage (none in tests), so it never writes over another twin's files.
+            ctx["twin"] = DigitalTwin(field_id=twin.field_id, grid=grid,
+                                      storage_dir=twin.storage_dir.parent if twin.storage_dir else None,
+                                      propagation_model=twin.propagation_model, crop_model=twin.crop_model,
+                                      zone_layout=twin.zone_layout, params=twin.params)
+            ctx["_versioned"] = False
+            ctx["fleet"] = None
+            twin = get_twin()
+        if req.growth_stage:
+            try:
+                twin.set_growth_stage(req.growth_stage)
+            except Exception:
+                pass
+        bands = _bands_on_grid(req, need, twin.state.grid.shape)
+        layers = bands_to_layers(bands)
+        means = {k: round(float(np.nanmean(v)), 4) for k, v in layers.items()}
+        ctx["user_field"] = {"name": req.name, "bands": bands, "layers": layers,
+                             "center": twin.state.grid.center_latlon(), "loaded_at": time.time(),
+                             "flights": [{"name": req.name, "at": time.time(), "sim_day": 0, "means": means}]}
+        out = build_user_field(seed=42, outbreaks=[])
+        g = twin.state.grid
+        out.update({"grid": {"rows": g.rows, "cols": g.cols, "cell_size_m": round(g.cell_size_m, 3),
+                             "center": g.center_latlon(), "area_ha": round(g.area_m2 / 10000.0, 3)},
+                    "means": means, "size_note": size_note})
+        return out
+
+    def _bands_on_grid(req, need, shape) -> Dict[str, np.ndarray]:
+        bands = {}
+        for b in need:
+            arr = np.array([[np.nan if v is None else v for v in row] for row in req.bands[b]], dtype=np.float32)
+            if arr.ndim != 2 or arr.size == 0:
+                raise HTTPException(400, f"Band '{b}' must be a non-empty 2D list")
+            if np.nanmax(arr) > 1.5:                      # 0-10000 / 0-65535 scaled reflectance
+                arr = arr / (10000.0 if np.nanmax(arr) <= 10000 else 65535.0)
+            bands[b] = _resample_to_grid(arr, shape)
+        return bands
+
+    def field_update(req, need) -> Dict[str, Any]:
+        """A new flight of the loaded field: the twin assimilates it as a survey (its uncertainty
+        shrinks), and the real field takes the observed values (its disease state is kept)."""
+        twin, vf, uf = get_twin(), get_virtual(), ctx["user_field"]
+        bands = _bands_on_grid(req, need, twin.state.grid.shape)
+        layers = bands_to_layers(bands)
+        before = vf.twin_error(twin)
+        std_before = float(np.sqrt(twin.state.var["ndvi"]).mean())
+        _assimilate_image(twin, layers, source=f"flight:{req.name}")
+        m = vf.truth.state.mean
+        for name in IMAGE_LAYERS:
+            if name in layers and name in m:
+                m[name] = np.clip(layers[name], -1.0 if name == "ndvi" else 0.0, 1.0).astype(np.float32)
+        vf.truth._refresh_stress()
+        for name in LAYERS:
+            vf.truth.state.var[name][:] = 0.0
+        means = {k: round(float(np.nanmean(v)), 4) for k, v in layers.items()}
+        uf.update({"bands": bands, "layers": layers})
+        uf.setdefault("flights", []).append({"name": req.name, "at": time.time(),
+                                            "sim_day": twin.state.sim_day, "means": means})
+        detect_anomalies()
+        ctx["field_version"] = ctx.get("field_version", 0) + 1
+        return {"status": "ok", "source": "upload", "mode": "update", "name": uf["name"],
+                "flights": len(uf["flights"]), "means": means, "error_before": before,
+                "error_after": vf.twin_error(twin),
+                "ndvi_uncertainty": {"before": round(std_before, 4),
+                                     "after": round(float(np.sqrt(twin.state.var["ndvi"]).mean()), 4)}}
+
+    @app.get("/field/flights", summary="Flights (uploads) of the current field")
+    def field_flights():
+        uf = ctx.get("user_field")
+        return {"name": uf["name"] if uf else None, "flights": (uf or {}).get("flights", [])}
+
+    @app.delete("/field/user", summary="Forget the uploaded field and go back to the simulated one")
+    def field_forget():
+        ctx["user_field"] = None
+        return sim_reset(SimReset(simulated=True))
+
+    @app.get("/field/source", summary="Which field the twin is tracking")
+    def field_source():
+        return field_source_view()
+
+    def field_source_view() -> Dict[str, Any]:
+        uf = ctx.get("user_field")
+        if uf:
+            lat, lon = uf["center"]
+            return {"source": "upload", "name": uf["name"], "center": [round(lat, 6), round(lon, 6)]}
+        return {"source": "simulated", "name": "Field Alpha (simulated)", "center": None}
+
     @app.post("/sim/advance", summary="Advance the virtual field and the twin together")
     def sim_advance(req: SimAdvance):
         twin, vf = get_twin(), get_virtual()
         _check_zones(twin, req.interventions)
-        weather, used = forecast(req.weather_source, req.days, vf.sim_day + 1)
+        source = req.weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        weather, used = forecast(source, req.days, vf.sim_day + 1)
         plan = [i.model_dump() for i in req.interventions]
         # Sprays flown by the fleet since the last advance take effect on day 1.
         flown = [{"day": 1, "zone_id": p["zone_id"], "type": p["type"]}
                  for p in ctx["pending_interventions"]]
         ctx["pending_interventions"] = []
         plan += flown
+        # As-applied spray maps (logs of real flights) since the last advance, applied where the spray landed.
+        applied_maps = ctx.pop("pending_coverage", [])
+        plan += applied_maps
         actual = vf.advance(req.days, weather, plan)        # truth gets the real weather
         result = twin.step(days=req.days, weather=weather, interventions=plan)  # twin gets the forecast
         record_error()
@@ -836,7 +1163,7 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
         wind = twin.state.last_weather or None
         reports = []
         for kind in (("scout", "spray") if req.kind == "auto" else (req.kind,)):
-            tasks, plan = plan_mission(kind, req)
+            tasks, plan = plan_mission(kind, req, flying=True)
             if req.backend == "mavlink":
                 report = mm.execute_plan_mavlink(
                     plan, fleet.frame, mavlink_connections(), homes=drone_homes(),
@@ -900,14 +1227,21 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
         _, plan = plan_mission(req.kind, req)
         homes = drone_homes()
         out = {}
+        lane_model = mm.lane_model_for(settings.twin_mavlink_mode, settings.twin_params_file.parent)
         for k, (d_id, a) in enumerate(plan.assignments.items()):
-            if a.tasks:
-                mission = mm.compile_mission(
-                    a, fleet.frame, transit_alt=14.0 + 2.0 * k, home=homes[d_id],
-                    lane_model=mm.lane_model_for(settings.twin_mavlink_mode, settings.twin_params_file.parent))
-                out[d_id] = {"items": len(mission.items), "pump_pwm": mission.spray_pwm,
-                             "waypoints": mm.to_qgc_wpl(mission)}
-        return {"kind": req.kind, "missions": out, "unassigned": [t.task_id for t in plan.unassigned]}
+            if not a.tasks:
+                continue
+            groups = sortie_groups(a.tasks, fleet.spec.tank_kg) if req.refills else [a.tasks]
+            for n, group in enumerate(groups, start=1):
+                part = Assignment(d_id, group, payload_kg=sum(t.payload_kg for t in group))
+                mission = mm.compile_mission(part, fleet.frame, transit_alt=14.0 + 2.0 * k,
+                                             home=homes[d_id], lane_model=lane_model)
+                key = d_id if len(groups) == 1 else f"{d_id}_sortie{n}"
+                out[key] = {"items": len(mission.items), "pump_pwm": mission.spray_pwm,
+                            "waypoints": mm.to_qgc_wpl(mission)}
+        return {"kind": req.kind, "missions": out, "unassigned": [t.task_id for t in plan.unassigned],
+                "blocked": plan.blocked, "wind_m_s": plan.wind_m_s,
+                "est_time_s": round(plan.makespan_s, 1)}
 
     @app.get("/swarm/sitl-homes", summary="One ArduCopter SITL instance per drone, at its launch pad")
     def swarm_sitl_homes():
@@ -998,7 +1332,7 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
     async def fly(kind: str, req: DemoRequest) -> Dict[str, Any]:
         mreq = MissionRequest(kind=kind, backend=req.backend, fungus_threshold=req.fungus_threshold)
         fleet = get_fleet()
-        tasks, plan = plan_mission(kind, mreq)
+        tasks, plan = plan_mission(kind, mreq, flying=True)
         if not tasks:
             return {"tasks": 0}
         if req.backend == "mavlink":
@@ -1155,6 +1489,7 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
             "field": field_snapshot(version) if version != since else None,
             "metrics": metrics_view(),
             "weather": frame_weather(),
+            "field_source": field_source_view(),
         }
 
     def frame_weather():
@@ -1196,6 +1531,210 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
             raise HTTPException(400, str(e))
         return {"results": results}
 
+    @app.post("/twin/ground-truth", summary="Assimilate field measurements (SPAD, disease score, water depth...)")
+    def twin_ground_truth(batch: GroundTruthBatch):
+        twin = get_twin()
+        out = gt.assimilate(twin, [r.model_dump() for r in batch.rows],
+                            harvest_map=lambda t: harvest_map_t_ha(t))
+        ctx.setdefault("ground_truth", []).extend(r.model_dump() for r in batch.rows)
+        if out.get("yield_check"):
+            ctx["yield_check"] = out["yield_check"]
+        return out
+
+    @app.get("/twin/ground-truth", summary="Measurements sent so far, and the last yield check")
+    def twin_ground_truth_list():
+        return {"rows": ctx.get("ground_truth", []), "yield_check": ctx.get("yield_check"),
+                "kinds": gt.KINDS}
+
+    @app.post("/twin/sentinel2", summary="Assimilate the newest clear Sentinel-2 scene over the field")
+    def twin_sentinel2(req: Sentinel2Request):
+        twin = get_twin()
+        try:
+            found = s2.latest_clear(twin.state.grid, req.days_back, req.max_cloud, req.min_clear)
+        except Exception as e:
+            raise HTTPException(502, f"Sentinel-2 catalogue or imagery unavailable: {e}")
+        if found["scene"] is None:
+            return {"assimilated": False, "reason": "no scene with enough clear sky over the field",
+                    "tried": found["tried"]}
+        out = s2.assimilate_scene(twin, found["scene"], ctx.setdefault("s2_bias", {}))
+        ctx.setdefault("s2_scenes", []).append({k: out.get(k) for k in ("scene", "date", "clear_fraction",
+                                                                       "bias_removed", "ndvi_mean_scene")})
+        return {**out, "tried": found["tried"]}
+
+    @app.get("/twin/sentinel2", summary="Sentinel-2 scenes assimilated so far")
+    def twin_sentinel2_list():
+        return {"scenes": ctx.get("s2_scenes", []), "bias": ctx.get("s2_bias", {})}
+
+    @app.post("/twin/as-applied", summary="A spray log (CSV or ArduPilot .bin): apply it where the spray landed")
+    async def twin_as_applied(file: UploadFile = File(...), swath_m: float = 5.0, label_rate_l_ha: float = 25.0,
+                              pump_channel: int = 9, pwm_on: int = 1300, apply_now: bool = False):
+        twin = get_twin()
+        data = await file.read()
+        try:
+            if file.filename.lower().endswith(".bin"):
+                import tempfile
+                with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tmp:
+                    tmp.write(data)
+                fixes = as_applied.read_dataflash(tmp.name, pump_channel, pwm_on)
+            else:
+                fixes = as_applied.read_csv(data.decode("utf-8", "replace"), label_rate_l_ha)
+        except Exception as e:
+            raise HTTPException(400, f"Could not read the log: {e}")
+        cov = as_applied.coverage_map(fixes, twin.state.grid, swath_m)
+        targets = [t.zone_id for t in tasks_from_twin(twin, "spray", get_fleet().frame, get_fleet().spec)]
+        report = as_applied.compare(cov, twin.zone_labels, targets)
+        iv = as_applied.intervention(cov)
+        if apply_now:
+            twin.step(days=1, interventions=[iv])
+        else:
+            ctx.setdefault("pending_coverage", []).append(iv)
+        ctx["as_applied_last"] = {"file": file.filename, "fixes": len(fixes), **report,
+                                  "applied": "now (1 day stepped)" if apply_now else "with the next simulated day"}
+        return {**ctx["as_applied_last"], "target_zones": targets,
+                "coverage": np.round(cov.astype(np.float64), 3).tolist()}
+
+    # ---------------- 3D canopy from photogrammetry ----------------
+    @app.post("/twin/canopy-height", summary="A photogrammetry DSM (+ optional bare-field DTM): measured crop height")
+    async def twin_canopy_height(dsm: UploadFile = File(...), dtm: Optional[UploadFile] = File(None)):
+        import tempfile
+        from src.spatial import canopy_height as chm
+        twin = get_twin()
+        paths = []
+        try:
+            for f in (dsm, dtm):
+                if f is None:
+                    paths.append(None)
+                    continue
+                with tempfile.NamedTemporaryFile(suffix=".tif", delete=False) as tmp:
+                    tmp.write(await f.read())
+                paths.append(tmp.name)
+            grid, lodging, rep = chm.from_files(paths[0], paths[1], twin.state.grid.rows, twin.state.grid.cols,
+                                                twin.state.growth_stage)
+        except Exception as e:
+            raise HTTPException(400, f"Could not read the elevation model: {e}")
+        ctx["canopy_height"] = {"twin": twin, "grid": grid, "lodging": lodging, "report": rep,
+                                "file": dsm.filename}
+        ctx["field_version"] = ctx.get("field_version", 0) + 1          # UE5 re-reads the field
+        notify_field_listeners()
+        return {"file": dsm.filename, **rep, "height_m": np.round(grid.astype(np.float64), 3).tolist()}
+
+    @app.get("/twin/canopy-height", summary="The last measured canopy height report")
+    def twin_canopy_height_get():
+        ch = ctx.get("canopy_height")
+        if not ch or ch["twin"] is not get_twin():
+            return {"available": False}
+        return {"available": True, "file": ch["file"], **ch["report"],
+                "height_m": np.round(ch["grid"].astype(np.float64), 3).tolist()}
+
+    # ---------------- village / region: cross-farm disease spread ----------------
+    def region_store() -> rg.RegionStore:
+        if ctx.get("region") is None:
+            twin = get_twin()
+            ctx["region"] = rg.RegionStore(twin.storage_dir.parent / "region_fields.json"
+                                           if twin.storage_dir else None)
+        return ctx["region"]
+
+    def region_fields(include_saved: bool) -> List[rg.RegionField]:
+        twin = get_twin()
+        g = twin.state.grid
+        lat, lon = g.center_latlon()
+        fungus = np.asarray(twin.state.mean["fungus"], dtype=np.float64)
+        live = rg.RegionField(id="live", name=(ctx.get("user_field") or {}).get("name", "This field (live twin)"),
+                              lat=lat, lon=lon, area_ha=g.rows * g.cols * g.cell_size_m ** 2 / 10_000.0,
+                              severity=round(float(np.mean(fungus > 0.2)), 3), source="live twin")
+        out = [live]
+        if include_saved:
+            try:
+                from src.storage import field_store
+                for f in field_store.list_fields():
+                    if f.get("lat") is None or f.get("lon") is None:
+                        continue
+                    if rg.distance_bearing(lat, lon, f["lat"], f["lon"])[0] < 100:      # the live field itself
+                        continue
+                    area = (f["width_m"] * f["height_m"] / 10_000.0) if f.get("width_m") and f.get("height_m") else 1.0
+                    out.append(rg.RegionField(id=f"saved{f['id']}", name=f["name"], lat=f["lat"], lon=f["lon"],
+                                              area_ha=area, severity=None, source="saved field"))
+            except Exception:
+                pass
+        out.extend(region_store().fields.values())
+        return out
+
+    @app.get("/region", summary="Fields in the village / block with cross-farm disease-spread warnings")
+    def region_view(days: int = 3, weather_source: Optional[str] = None, include_saved: bool = True):
+        twin = get_twin()
+        days = max(1, min(days, 7))
+        source = weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        weather, used = forecast(source, days, twin.state.sim_day + 1)
+        risk = disease_risk.outlook(weather)
+        worst = max(risk["diseases"], key=lambda d: d["peak"]) if risk["diseases"] else None
+        fields = region_fields(include_saved)
+        for f in fields:
+            f.weather_risk = worst["level"] if worst else None
+        rows = rg.warnings(fields, weather)
+        return {"fields": rows, "warnings": sum(r["warning"] for r in rows),
+                "wind": [{"from_deg": w.get("wind_direction"), "speed_kmh": w.get("wind_speed")} for w in weather],
+                "weather_source": used, "weather_risk": worst["level"] if worst else None,
+                "weather_risk_disease": worst["disease"] if worst else None,
+                "model": {"kernel": f"(1 + d/{rg.D0_M:.0f} m)^-{rg.B}", "reference":
+                          "1.0 = a 1 ha field at 10% severity, 500 m directly upwind",
+                          "calibrated": False}}
+
+    @app.post("/region/fields", summary="Add or update a neighbour field / disease report")
+    def region_add(req: RegionFieldIn):
+        try:
+            f = region_store().upsert(req.name, req.lat, req.lon, req.area_ha, req.severity, req.disease)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"id": f.id, "name": f.name}
+
+    @app.delete("/region/fields/{fid}", summary="Remove a neighbour field")
+    def region_remove(fid: str):
+        if not region_store().remove(fid):
+            raise HTTPException(404, f"No region field '{fid}'")
+        return {"removed": fid}
+
+    # ---------------- IoT sensors ----------------
+    @app.post("/sensors/register", summary="Register a field sensor (water tube, soil moisture probe)")
+    def sensors_register(req: SensorRegister):
+        twin = get_twin()
+        try:
+            lat, lon = gt.locate(twin, req.model_dump())
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if twin.state.grid.latlon_to_cell(lat, lon) is None:
+            raise HTTPException(400, "Sensor lies outside the field")
+        ctx.setdefault("sensors", {})[req.sensor_id] = {"sensor_id": req.sensor_id, "kind": req.kind,
+                                                       "lat": lat, "lon": lon, "readings": [],
+                                                       "assimilated_day": None}
+        row, col = twin.state.grid.latlon_to_cell(lat, lon)
+        return {"registered": req.sensor_id, "lat": lat, "lon": lon, "row": int(row), "col": int(col)}
+
+    @app.post("/sensors/reading", summary="A sensor reading; assimilated once per twin day per sensor")
+    def sensors_reading(req: SensorReading):
+        sensors = ctx.setdefault("sensors", {})
+        s = sensors.get(req.sensor_id)
+        if s is None:
+            raise HTTPException(404, f"Unknown sensor '{req.sensor_id}': register it first")
+        ts = req.timestamp or time.time()
+        s["readings"] = (s["readings"] + [[ts, req.value]])[-500:]
+        twin = get_twin()
+        # Readings minutes apart share most of their error: assimilate one per twin day,
+        # so a chatty sensor does not make the twin over-confident.
+        if s["assimilated_day"] == twin.state.sim_day:
+            return {"stored": True, "assimilated": False}
+        res = gt.assimilate(twin, [{"kind": s["kind"], "value": req.value, "lat": s["lat"], "lon": s["lon"],
+                                    "radius_m": 10.0}], source="iot")
+        if res["skipped"]:
+            raise HTTPException(400, res["skipped"][0]["error"])
+        s["assimilated_day"] = twin.state.sim_day
+        return {"stored": True, "assimilated": True, **res["assimilated"][0]}
+
+    @app.get("/sensors", summary="Registered sensors and their recent readings")
+    def sensors_list():
+        return {"sensors": [{**{k: v for k, v in s.items() if k != "readings"},
+                             "last": s["readings"][-1] if s["readings"] else None,
+                             "readings": s["readings"][-48:]} for s in ctx.get("sensors", {}).values()]}
+
     @app.post("/twin/observe/grid", summary="Assimilate a raster observation")
     def twin_observe_grid(obs: GridObservation):
         if obs.layer not in LAYERS:
@@ -1212,6 +1751,60 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
         _check_zones(twin, req.interventions)
         return twin.what_if(days=req.days, weather=req.weather,
                             interventions=[i.model_dump() for i in req.interventions])
+
+    @app.post("/twin/spray-decision", summary="Spray now, later or not at all: rupees, risk and timing")
+    def twin_spray_decision(req: SprayDecisionRequest):
+        twin = get_twin()
+        if req.zones:
+            _check_zones(twin, [Intervention(zone_id=z, type="Fungicide Spray") for z in req.zones])
+        source = req.weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        weather, used = forecast(source, req.horizon_days, twin.state.sim_day + 1)
+        members = None
+        if req.ensemble:
+            lat, lon = twin.state.grid.center_latlon()
+            members, used = get_ensemble(lat, lon, req.horizon_days, members=req.samples,
+                                         source="synthetic" if source == "synthetic" else "auto",
+                                         start_day=twin.state.sim_day + 1)
+        out = spray_options(twin, lambda t: expected_harvest_t_ha(t), weather, zones=req.zones,
+                            threshold=req.fungus_threshold, min_infected_frac=req.min_infected_frac,
+                            delays=req.delays, horizon_days=req.horizon_days, samples=req.samples,
+                            product_l_ha=req.product_l_ha, weather_members=members, risk=req.risk)
+        return {**out, "weather_source": used}
+
+    @app.post("/twin/irrigation-plan", summary="Continuous flooding vs AWD: water saved, yield, next irrigation per zone")
+    def twin_irrigation_plan(req: IrrigationRequest):
+        twin = get_twin()
+        source = req.weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        weather, used = forecast(source, req.horizon_days, twin.state.sim_day + 1)
+        out = water.compare(twin, weather, lambda t: expected_harvest_t_ha(t), req.horizon_days,
+                            req.threshold_cm, req.pump_rs_per_ha_mm)
+        return {**out, "weather_source": used}
+
+    @app.post("/twin/season-plan", summary="Week-by-week nitrogen and fungicide plan to harvest (rollout on the twin)")
+    def twin_season_plan(req: SeasonPlanRequest):
+        twin = get_twin()
+        source = req.weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        lat, lon = twin.state.grid.center_latlon()
+        members, used = get_ensemble(lat, lon, 15, members=req.samples,
+                                     source="synthetic" if source == "synthetic" else "auto",
+                                     start_day=twin.state.sim_day + 1)
+        out = season.plan(twin, lambda t: expected_harvest_t_ha(t), members, req.max_weeks, req.samples,
+                          req.fungus_threshold)
+        return {**out, "weather_source": used + " + seasonal synthetic after day 15"}
+
+    @app.get("/twin/disease-risk", summary="Blast, brown spot and sheath blight risk from leaf wetness")
+    def twin_disease_risk(days: int = 7, weather_source: Optional[str] = None):
+        twin = get_twin()
+        source = weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        weather, used = forecast(source, max(1, min(days, 16)), twin.state.sim_day + 1)
+        canopy = float(np.nanmean(twin.state.mean["ndvi"])) >= 0.6     # sheath blight needs a closed canopy
+        return {**disease_risk.outlook(weather, canopy_closed=canopy), "weather_source": used,
+                "canopy_closed": canopy}
+
+    @app.get("/twin/scouting-targets", summary="Zones where scouting would change the spray decision most")
+    def twin_scouting_targets(fungus_threshold: float = 0.2):
+        twin = get_twin()
+        return {"zones": scouting_targets(twin, fungus_threshold), "zone_risk": zone_risk(twin, fungus_threshold)}
 
     @app.post("/twin/stage", summary="Set the paddy growth stage")
     def twin_stage(req: StageRequest):

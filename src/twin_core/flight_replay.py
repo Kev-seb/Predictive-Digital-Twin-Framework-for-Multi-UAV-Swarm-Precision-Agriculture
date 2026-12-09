@@ -226,31 +226,58 @@ def default_weather(start: dt.date, end: dt.date) -> List[Dict[str, float]]:
     return synthetic_weather((end - start).days, seed=start.toordinal())
 
 
+def _calibrated(path: Path, dn: np.ndarray, cache: Dict) -> Optional[np.ndarray]:
+    """DJI sunlight-sensor calibration (src/core/dji_radiometry.py); None when the tags are missing."""
+    from src.core import dji_radiometry as dr
+    meta = dr.read_meta(path)
+    if meta is None:
+        return None
+    key = (dn.shape, meta["CalibratedOpticalCenterX"], meta["CalibratedOpticalCenterY"],
+           tuple(meta["VignettingData"]))
+    if key not in cache:
+        cache.clear() if len(cache) > 8 else None
+        cache[key] = dr.vignetting(dn.shape, meta)
+    return dr.relative_reflectance(dn, meta, cache[key])
+
+
 def flight_observations(flight: FlightImages, tiles: int = 3, max_images: Optional[int] = None,
-                        default_alt_m: float = 30.0, seed: int = 0):
-    """(lat, lon, ndvi, patch_m) for every usable image tile of a flight, and counts."""
+                        default_alt_m: float = 30.0, seed: int = 0, radiometry: str = "raw"):
+    """(lat, lon, ndvi, patch_m) for every usable image tile of a flight, and counts.
+
+    radiometry: 'raw' = NDVI from DNs (as before); 'dji' = from the sunlight-sensor calibration in each
+    image's XMP (images without the tags fall back to raw and are counted in 'uncalibrated')."""
     prefixes = list(flight.prefixes)
     if max_images and len(prefixes) > max_images:
         rng = np.random.default_rng(seed)
         prefixes = [prefixes[i] for i in sorted(rng.choice(len(prefixes), max_images, replace=False))]
-    obs, no_pose = [], 0
+    obs, no_pose, uncal, vcache = [], 0, 0, {}
     for pre in prefixes:
         red_path = pre.with_name(pre.name + "_MS_R.TIF")
         pose = read_pose(red_path, default_alt_m)
         if pose is None:
             no_pose += 1
             continue
-        red, nir = read_band(red_path), read_band(pre.with_name(pre.name + "_MS_NIR.TIF"))
+        nir_path = pre.with_name(pre.name + "_MS_NIR.TIF")
+        red, nir = read_band(red_path), read_band(nir_path)
         if red.shape != nir.shape:
             continue
+        if radiometry == "dji":
+            r_cal, n_cal = _calibrated(red_path, red, vcache), _calibrated(nir_path, nir, vcache)
+            if r_cal is not None and n_cal is not None:
+                red, nir = r_cal, n_cal
+            else:
+                uncal += 1
         obs.extend(image_tiles(red, nir, pose, tiles))
-    return obs, {"images": len(prefixes), "no_position": no_pose, "tiles": len(obs)}
+    counts = {"images": len(prefixes), "no_position": no_pose, "tiles": len(obs)}
+    if radiometry == "dji":
+        counts["uncalibrated"] = uncal
+    return obs, counts
 
 
 def replay(flights: Sequence[FlightImages], make_twin: Callable[[FieldGrid], "DigitalTwin"],
            weather: WeatherFn = default_weather, transplant: Optional[dt.date] = None,
            tiles: int = 3, max_images: Optional[int] = None, obs_var: float = 0.0025,
-           on_flight: Optional[Callable] = None) -> Dict:
+           on_flight: Optional[Callable] = None, radiometry: str = "raw") -> Dict:
     """
     Run the twin through ``flights``. Two twins start alike: one assimilates
     each flight (the digital twin), the other never does (model only). Each
@@ -271,7 +298,7 @@ def replay(flights: Sequence[FlightImages], make_twin: Callable[[FieldGrid], "Di
 
     per_flight, all_obs = [], {}
     for f in field_flights:
-        all_obs[f.flight_id] = flight_observations(f, tiles, max_images)
+        all_obs[f.flight_id] = flight_observations(f, tiles, max_images, radiometry=radiometry)
     pts = [(o[0], o[1]) for obs, _ in all_obs.values() for o in obs]
     if not pts:
         raise ValueError("no image had a usable position (GPS) and R/NIR bands")
@@ -281,13 +308,17 @@ def replay(flights: Sequence[FlightImages], make_twin: Callable[[FieldGrid], "Di
     for t in (twin, model_only):
         # Transplanting day: thermal time starts at zero, the canopy is young seedlings.
         t.state.scalars["gdd"] = 0.0
+        t.state.scalars["routine_n_done"] = 0
         t.state.growth_stage = stage_for_gdd(t.params, 0.0)
         t.state.mean["ndvi"][:] = ndvi_potential(t.params, 0.0)
         t._refresh_stress()
     day = transplant
+    samples: List[Dict[str, float]] = []     # per-cell forecast errors, for hybrid (physics + ML) models
+    seen = 0
     for f in field_flights:
         obs, counts = all_obs[f.flight_id]
         gap = (f.date - day).days
+        w = []
         if gap > 0:
             w = weather(day, f.date)
             twin.step(gap, w)
@@ -312,12 +343,21 @@ def replay(flights: Sequence[FlightImages], make_twin: Callable[[FieldGrid], "Di
                     "model_only_rmse": round(float(np.sqrt(np.mean((pred0 - zi) ** 2))), 4),
                     "observed_spread": round(float(np.std(zi)), 4),
                 })
+                if seen:      # the twin has assimilated at least one flight: its forecast error is informative
+                    var = np.array([twin.state.var["ndvi"][cells[i]] for i in inside])
+                    temp = float(np.mean([x.get("temperature", 28.0) for x in w])) if w else 28.0
+                    rain = float(np.sum([x.get("precipitation", 0.0) for x in w])) if w else 0.0
+                    for k in range(len(inside)):
+                        samples.append({"flight": f.flight_id, "pred": float(pred[k]), "model_only": float(pred0[k]),
+                                        "var": float(var[k]), "gap_days": float(gap), "gdd": float(twin.state.scalars.get("gdd", 0.0)),
+                                        "temp_mean": temp, "rain_sum": rain, "observed": float(zi[k])})
             raster = rasterize(grid, obs)
             row["cells_observed"] = int(np.isfinite(raster).sum())
             twin.observe_grid("ndvi", raster, source="multispectral", obs_var=obs_var)
+            seen += 1
         row["twin_growth_stage"] = twin.state.growth_stage
         per_flight.append(row)
         if on_flight:
             on_flight(row, twin, before, raster)
     return {"grid": grid.to_dict(), "transplant": transplant.isoformat(), "flights": per_flight,
-            "twin": twin, "model_only": model_only}
+            "twin": twin, "model_only": model_only, "samples": samples}

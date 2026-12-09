@@ -68,6 +68,11 @@ def main(argv=None):
     ap.add_argument("--params", type=Path, default=settings.twin_params_file,
                     help="calibrated paddy parameters (default: scripts/calibrate_paddy.py output)")
     ap.add_argument("--offline", action="store_true", help="synthetic weather instead of Open-Meteo")
+    ap.add_argument("--routine-n", action="store_true",
+                    help="assume the farmer's usual nitrogen splits (tillering, panicle initiation); the dataset "
+                         "has no management records")
+    ap.add_argument("--radiometry", choices=["raw", "dji"], default="dji",
+                    help="'dji': reflectance from each image's sunlight-sensor tags (src/core/dji_radiometry.py)")
     ap.add_argument("--no-maps", action="store_true")
     ap.add_argument("--save-twin", action="store_true", help="save the twin as field real_<field>")
     ap.add_argument("--out", type=Path, default=None)
@@ -79,6 +84,10 @@ def main(argv=None):
     if not flights:
         sys.exit(f"No flight folders for field {a.field} under {a.raw}")
     params = PaddyParams.from_json(a.params) if a.params and Path(a.params).exists() else PaddyParams()
+    if a.routine_n:
+        import dataclasses
+        from src.twin_core.paddy_model import ROUTINE_N_GDD
+        params = dataclasses.replace(params, routine_n_gdd=list(ROUTINE_N_GDD))
     print(f"{len(flights)} flights for {a.field}; parameters: "
           f"{a.params if a.params and Path(a.params).exists() else 'defaults (run calibrate_paddy.py first)'}")
     out = a.out or ROOT / "outputs" / "replay" / a.field
@@ -121,7 +130,8 @@ def main(argv=None):
         sys.exit("No image had a GPS position (DJI XMP or EXIF).")
 
     result = replay(flights, make_twin, weather_fn, tiles=a.tiles,
-                    max_images=a.max_images or None, obs_var=a.obs_var, on_flight=on_flight)
+                    max_images=a.max_images or None, obs_var=a.obs_var, on_flight=on_flight,
+                    radiometry=a.radiometry)
 
     rows = result["flights"]
     print(f"\nWeather: {weather['source']}.  Transplanting: {result['transplant']}.  "
@@ -148,8 +158,14 @@ def main(argv=None):
             if r["flight_id"] in maps:
                 before, measured, after = maps[r["flight_id"]]
                 save_map(out / f"flight_{r['flight_id']}.png", r, before, after, measured)
+    if result.get("samples"):       # per-cell forecast errors for research/12_hybrid_residual.py
+        import csv
+        with open(out / "samples.csv", "w", newline="") as fh:
+            wr = csv.DictWriter(fh, fieldnames=list(result["samples"][0]))
+            wr.writeheader()
+            wr.writerows(result["samples"])
     (out / "report.json").write_text(json.dumps(
-        {"field": a.field, "weather": weather["source"], "transplant": result["transplant"],
+        {"field": a.field, "radiometry": a.radiometry, "routine_n": a.routine_n, "weather": weather["source"], "transplant": result["transplant"],
          "grid": result["grid"], "flights": rows}, indent=2))
     print(f"\nReport and maps in {out}")
     if a.save_twin:
