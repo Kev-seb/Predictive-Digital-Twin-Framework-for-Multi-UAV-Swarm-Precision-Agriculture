@@ -1,0 +1,40 @@
+{
+  "classes": [
+    "Healthy",
+    "Bacterial leaf blight",
+    "Blast",
+    "Brown spot",
+    "Narrow brown spot",
+    "Sheath blight",
+    "Tungro"
+  ],
+  "normalize": {
+    "mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "std": [
+      0.229,
+      0.224,
+      0.225
+    ]
+  },
+  "input": [
+    null,
+    3,
+    224,
+    224
+  ],
+  "preprocess": "resize shorter side to 256, centre-crop 224, RGB 0-1, normalise",
+  "opset": 17,
+  "source": "models/disease/rice_disease_effb0.pt",
+  "verification": {
+    "file": "models\\edge\\rice_disease_effb0.onnx",
+    "max_prob_diff": 3.9517879486083984e-05,
+    "same_top1": true,
+    "cpu_ms_per_image": 4.86,
+    "images_per_s": 205.8,
+    "size_mb": 16.1
+  }
+}

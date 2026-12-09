@@ -846,20 +846,8 @@ if show_page(0):
                 "and the report) is computed from this image.")
 
     def _geo_center(img):
-        """(lat, lon) of the image centre from its georeference, or None."""
-        t, crs = getattr(img, "transform", None), getattr(img, "crs", None)
-        if t is None or not crs:
-            return None
-        x = t.c + t.a * img.width / 2 + t.b * img.height / 2
-        y = t.f + t.d * img.width / 2 + t.e * img.height / 2
-        if "4326" in str(crs):
-            return float(y), float(x)
-        try:
-            from rasterio.warp import transform as _warp
-            xs, ys = _warp(crs, "EPSG:4326", [x], [y])
-            return float(ys[0]), float(xs[0])
-        except Exception:
-            return None
+        from src.dashboard import twin_link
+        return twin_link.geo_center(img)
 
     def _set_field(img, name, source, flight=False, path=None, report=None, saved_field_id=None):
         """flight=True: a new flight of the loaded field (the twin is updated, not replaced).

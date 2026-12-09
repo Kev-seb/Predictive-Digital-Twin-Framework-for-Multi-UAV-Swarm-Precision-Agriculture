@@ -47,6 +47,23 @@ def footprint_m(img) -> tuple[float, float] | None:
     return w_units, h_units                      # projected CRS: already metres
 
 
+def geo_center(img) -> tuple[float, float] | None:
+    """(lat, lon) of the image centre from its georeference, or None."""
+    t, crs = getattr(img, "transform", None), getattr(img, "crs", None)
+    if t is None or not crs:
+        return None
+    x = t.c + t.a * img.width / 2 + t.b * img.height / 2
+    y = t.f + t.d * img.width / 2 + t.e * img.height / 2
+    if "4326" in str(crs):
+        return float(y), float(x)
+    try:
+        from rasterio.warp import transform as _warp
+        xs, ys = _warp(crs, "EPSG:4326", [x], [y])
+        return float(ys[0]), float(xs[0])
+    except Exception:
+        return None
+
+
 def push_field(img, name: str, geo=None, growth_stage: str | None = None, mode: str = "new") -> tuple[bool, str]:
     """Make the uploaded image the twin's field ('new'), or a new flight of it ('update'). (ok, message)."""
     body = {"name": name, "bands": {k: _downsample(img.bands[k]) for k in ("green", "red", "red_edge", "nir")},
