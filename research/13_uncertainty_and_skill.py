@@ -108,7 +108,7 @@ def main():
                   f"CRPS {r['crps']:.4f}  coverage 90% {r['coverage']['90%']:.2f}  95% {r['coverage']['95%']:.2f}")
     if len(sys.argv) > 1:
         import pandas as pd
-        frames = [pd.read_csv(p) for p in Path(sys.argv[1]).glob("replay_*/samples.csv")]
+        frames = [pd.read_csv(p) for p in [*Path(sys.argv[1]).glob("replay_*/samples.csv"), *Path(sys.argv[1]).glob("*/samples.csv")]]
         if frames:
             df = pd.concat(frames)
             sd = np.sqrt(df["var"] + 0.0025)

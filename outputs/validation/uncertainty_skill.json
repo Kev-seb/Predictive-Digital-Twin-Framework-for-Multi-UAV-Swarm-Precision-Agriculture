@@ -381,6 +381,31 @@
   },
   "real_flights": {
     "samples": 18900,
+    "rmse": 0.0811,
+    "bias": -0.0065,
+    "crps": 0.0409,
+    "coverage": {
+      "50%": 0.567,
+      "80%": 0.824,
+      "90%": 0.887,
+      "95%": 0.923
+    },
+    "pit": [
+      0.078,
+      0.0796,
+      0.1373,
+      0.13,
+      0.1307,
+      0.1287,
+      0.0766,
+      0.0591,
+      0.0822,
+      0.0978
+    ],
+    "setup": "DJI sunlight-sensor calibration, routine N splits, NDVI curve fitted on the other field"
+  },
+  "real_flights_raw_dn": {
+    "samples": 18900,
     "rmse": 0.1832,
     "bias": -0.1061,
     "crps": 0.0996,

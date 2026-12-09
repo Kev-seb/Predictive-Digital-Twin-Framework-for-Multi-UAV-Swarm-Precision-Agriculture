@@ -47,6 +47,11 @@ def render(expanded: bool = False) -> None:
             return
         st.caption("Before each real flight the twin predicted the field's NDVI, then learned from what the drone "
                    "measured. Lower error is better; the crop model alone shows what the twin adds.")
+        setup = reports[0]
+        if setup.get("radiometry") == "dji":
+            st.caption("Drone NDVI from each image's sunlight-sensor calibration (checked against Sentinel-2 below); "
+                       + ("the farmer's usual nitrogen splits assumed (no management records); " if setup.get(
+                           "routine_n") else "") + "crop curve fitted on the other field, so each field is unseen.")
         cols = st.columns(len(reports))
         for col, rep in zip(cols, reports):
             s = summary(rep)
@@ -87,6 +92,23 @@ def _chart(rep: dict) -> None:
 
 UNC_FILE = ROOT / "outputs" / "validation" / "uncertainty_skill.json"
 HYBRID_CARD = ROOT / "models" / "hybrid" / "ndvi_residual_card.json"
+S2_FILE = ROOT / "outputs" / "validation" / "dji_vs_sentinel2.json"
+
+
+def _s2_check(r: dict) -> None:
+    """Drone NDVI (raw vs calibrated) against Sentinel-2 on the same days: research/14."""
+    import pandas as pd
+    raw, cal = r.get("raw_vs_s2"), r.get("dji_vs_s2")
+    if not raw or not cal:
+        return
+    st.markdown(f"**Is the drone NDVI right?** Checked against Sentinel-2 ({cal['n']} flights with a clear scene "
+                f"within {r['window_days']} days; the satellite is independent of the drone calibration).")
+    st.dataframe(pd.DataFrame([
+        {"Drone NDVI": "Raw sensor numbers", "Bias vs satellite": raw["bias"], "RMSE": raw["rmse"],
+         "Season correlation": raw["r"], "Season range": raw["drone_range"]},
+        {"Drone NDVI": "Sunlight-sensor calibrated", "Bias vs satellite": cal["bias"], "RMSE": cal["rmse"],
+         "Season correlation": cal["r"], "Season range": cal["drone_range"]},
+    ]), hide_index=True, use_container_width=True)
 
 
 def render_page() -> None:
@@ -118,6 +140,13 @@ def render_page() -> None:
                 st.markdown(f"**Real flights** ({rf['samples']:,} cells): NDVI forecast RMSE {rf['rmse']:.3f}, "
                             f"bias {rf['bias']:+.3f}; the 90% range held the measurement "
                             f"{rf['coverage']['90%'] * 100:.0f}% of the time.")
+            if r.get("real_flights_raw_dn") and r.get("real_flights"):
+                a, b = r["real_flights_raw_dn"], r["real_flights"]
+                st.caption(f"Before the drone calibration (raw sensor numbers): RMSE {a['rmse']:.3f}, bias "
+                           f"{a['bias']:+.3f}, 90% range held {a['coverage']['90%'] * 100:.0f}%. The over-confidence "
+                           "came from the data, not the twin.")
+        if S2_FILE.exists():
+            _s2_check(json.loads(S2_FILE.read_text(encoding="utf-8")))
         if HYBRID_CARD.exists():
             card = json.loads(HYBRID_CARD.read_text(encoding="utf-8"))
             d = card.get("decision", {})

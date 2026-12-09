@@ -50,6 +50,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 STAGES = ("Nursery", "Vegetative", "Booting", "Flowering", "Mature")
+ROUTINE_N_GDD = [350.0, 950.0]     # ~3 weeks after transplanting (tillering), ~panicle initiation
 
 
 @dataclass
@@ -92,6 +93,11 @@ class PaddyParams:
     n_leach_per_mm_perc: float = 0.0004
     n_sufficient: float = 0.35
     n_topdress: float = 0.25
+    # Routine farmer top-dressing at these thermal times (GDD after transplanting), whole field.
+    # Empty = none (the app's default: N is managed through the twin's recommendations). The real-flight
+    # replay uses ROUTINE_N_GDD, the usual split for transplanted rice: active tillering and panicle
+    # initiation (the basal dose is the starting nitrogen).
+    routine_n_gdd: List[float] = field(default_factory=list)
 
     # --- disease
     r_max_per_day: float = 0.20      # apparent infection rate under ideal conditions
@@ -304,6 +310,11 @@ class PaddyFieldSimulator:
         if nt.any():
             m["nitrogen"] = np.clip(m["nitrogen"] + nt * p.n_topdress, 0.0, 1.0).astype(np.float32)
             logs.append(f"Nitrogen top-dress applied to {self._zone_list(interventions, 'Nutrient Top-Dress')}.")
+        done = int(st.scalars.get("routine_n_done", 0))
+        if done < len(p.routine_n_gdd) and st.scalars.get("gdd", 0.0) >= sorted(p.routine_n_gdd)[done]:
+            m["nitrogen"] = np.clip(m["nitrogen"] + p.n_topdress, 0.0, 1.0).astype(np.float32)
+            st.scalars["routine_n_done"] = done + 1
+            logs.append("Routine nitrogen top-dress (farmer practice) on the whole field.")
         f_n = np.clip(m["nitrogen"] / p.n_sufficient, 0.4, 1.0)
 
         # ---------------- disease
