@@ -827,6 +827,9 @@ if PAGE == "farm":
 if PAGE == "leafcheck":
     from src.dashboard import leaf_check
     leaf_check.render()
+if PAGE == "fielddata":
+    from src.dashboard import field_data
+    field_data.render()
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1025,6 +1028,8 @@ if show_page(0):
                        + f"; NDVI 5th–95th percentile {_lr['ndvi_p5']:.2f} – {_lr['ndvi_p95']:.2f}.")
             for _w in _lr["warnings"]:
                 st.warning(_w, icon=":material/report:")
+        from src.dashboard import field_data as _fd
+        _fd.calibration_panel(_set_field)
         link = st.session_state.get("twin_link")
         if link:
             (st.info if link[0] else st.warning)(link[1], icon=":material/hub:" if link[0] else ":material/cloud_off:")

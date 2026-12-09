@@ -86,6 +86,7 @@ from src.config.config import settings
 from src.twin_core import LAYERS, DigitalTwin, FieldGrid
 from src.twin_core.ingest import bands_to_layers, ingest_multispectral, ingest_rgb_result
 from src.twin_core.swarm import Assignment, Fleet, allocate, sortie_groups, tasks_from_twin
+from src.twin_core import ground_truth as gt
 from src.twin_core.decisions import scouting_targets, spray_options, zone_risk
 from src.twin_core import mavlink_mission as mm
 from src.twin_core.virtual_field import VirtualField, serpentine_waypoints
@@ -96,6 +97,10 @@ BLANKET_DOSE_L_PER_HA = 25.0      # conventional whole-field fungicide spraying,
 
 
 def expected_harvest_t_ha(twin: DigitalTwin, state=None) -> float:
+    return float(harvest_map_t_ha(twin, state).mean())
+
+
+def harvest_map_t_ha(twin: DigitalTwin, state=None) -> np.ndarray:
     """
     Expected paddy harvest (t/ha) if the crop keeps its current relative
     health to maturity: each cell's NDVI relative to the stage's NDVI
@@ -116,7 +121,7 @@ def expected_harvest_t_ha(twin: DigitalTwin, state=None) -> float:
     equiv = np.clip(ndvi / pot, 0.0, 1.0) * peak
     pred = CropYieldPredictor("Paddy Rice")
     biomass = pred.estimate_biomass(equiv, equiv, "Mature")
-    return float(pred.predict_yield(biomass, st.mean["stress"], {}, "Mature").mean())
+    return np.asarray(pred.predict_yield(biomass, st.mean["stress"], {}, "Mature"), dtype=np.float64)
 
 WeatherSource = Literal["manual", "synthetic", "openmeteo", "auto"]
 
@@ -293,6 +298,34 @@ class SprayDecisionRequest(BaseModel):
     samples:           int = Field(8, ge=2, le=32)
     product_l_ha:      float = Field(1.0, gt=0.0, le=10.0, description="formulated fungicide, L/ha")
     weather_source:    Optional[WeatherSource] = None
+
+
+class GroundTruthRow(BaseModel):
+    kind:    str = Field(..., description="spad, leaf_n_pct, disease_ses, water_depth_cm, soil_vwc_pct, yield_t_ha")
+    value:   float
+    lat:     Optional[float] = None
+    lon:     Optional[float] = None
+    zone_id: Optional[int] = None
+    date:    Optional[str] = None
+    note:    Optional[str] = None
+
+
+class GroundTruthBatch(BaseModel):
+    rows: List[GroundTruthRow]
+
+
+class SensorRegister(BaseModel):
+    sensor_id: str = Field(..., min_length=1, max_length=64)
+    kind:      Literal["water_depth_cm", "soil_vwc_pct"]
+    lat:       Optional[float] = None
+    lon:       Optional[float] = None
+    zone_id:   Optional[int] = None
+
+
+class SensorReading(BaseModel):
+    sensor_id: str
+    value:     float
+    timestamp: Optional[float] = Field(None, description="unix seconds; default now")
 
 
 class StageRequest(BaseModel):
@@ -1444,6 +1477,63 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
         except ValueError as e:
             raise HTTPException(400, str(e))
         return {"results": results}
+
+    @app.post("/twin/ground-truth", summary="Assimilate field measurements (SPAD, disease score, water depth...)")
+    def twin_ground_truth(batch: GroundTruthBatch):
+        twin = get_twin()
+        out = gt.assimilate(twin, [r.model_dump() for r in batch.rows],
+                            harvest_map=lambda t: harvest_map_t_ha(t))
+        ctx.setdefault("ground_truth", []).extend(r.model_dump() for r in batch.rows)
+        if out.get("yield_check"):
+            ctx["yield_check"] = out["yield_check"]
+        return out
+
+    @app.get("/twin/ground-truth", summary="Measurements sent so far, and the last yield check")
+    def twin_ground_truth_list():
+        return {"rows": ctx.get("ground_truth", []), "yield_check": ctx.get("yield_check"),
+                "kinds": gt.KINDS}
+
+    # ---------------- IoT sensors ----------------
+    @app.post("/sensors/register", summary="Register a field sensor (water tube, soil moisture probe)")
+    def sensors_register(req: SensorRegister):
+        twin = get_twin()
+        try:
+            lat, lon = gt.locate(twin, req.model_dump())
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if twin.state.grid.latlon_to_cell(lat, lon) is None:
+            raise HTTPException(400, "Sensor lies outside the field")
+        ctx.setdefault("sensors", {})[req.sensor_id] = {"sensor_id": req.sensor_id, "kind": req.kind,
+                                                       "lat": lat, "lon": lon, "readings": [],
+                                                       "assimilated_day": None}
+        row, col = twin.state.grid.latlon_to_cell(lat, lon)
+        return {"registered": req.sensor_id, "lat": lat, "lon": lon, "row": int(row), "col": int(col)}
+
+    @app.post("/sensors/reading", summary="A sensor reading; assimilated once per twin day per sensor")
+    def sensors_reading(req: SensorReading):
+        sensors = ctx.setdefault("sensors", {})
+        s = sensors.get(req.sensor_id)
+        if s is None:
+            raise HTTPException(404, f"Unknown sensor '{req.sensor_id}': register it first")
+        ts = req.timestamp or time.time()
+        s["readings"] = (s["readings"] + [[ts, req.value]])[-500:]
+        twin = get_twin()
+        # Readings minutes apart share most of their error: assimilate one per twin day,
+        # so a chatty sensor does not make the twin over-confident.
+        if s["assimilated_day"] == twin.state.sim_day:
+            return {"stored": True, "assimilated": False}
+        res = gt.assimilate(twin, [{"kind": s["kind"], "value": req.value, "lat": s["lat"], "lon": s["lon"],
+                                    "radius_m": 10.0}], source="iot")
+        if res["skipped"]:
+            raise HTTPException(400, res["skipped"][0]["error"])
+        s["assimilated_day"] = twin.state.sim_day
+        return {"stored": True, "assimilated": True, **res["assimilated"][0]}
+
+    @app.get("/sensors", summary="Registered sensors and their recent readings")
+    def sensors_list():
+        return {"sensors": [{**{k: v for k, v in s.items() if k != "readings"},
+                             "last": s["readings"][-1] if s["readings"] else None,
+                             "readings": s["readings"][-48:]} for s in ctx.get("sensors", {}).values()]}
 
     @app.post("/twin/observe/grid", summary="Assimilate a raster observation")
     def twin_observe_grid(obs: GridObservation):
