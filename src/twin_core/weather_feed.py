@@ -24,6 +24,21 @@ from src.twin_core.twin import DEFAULT_WEATHER
 Weather = Dict[str, float]
 
 
+WIND_DIR = "winddirection_10m_dominant"     # where the wind blows FROM, degrees clockwise from north
+
+
+def _circular_mean_deg(values) -> Optional[float]:
+    v = [float(x) for x in values if x is not None]
+    if not v:
+        return None
+    r = np.radians(v)
+    return float(np.degrees(np.arctan2(np.mean(np.sin(r)), np.mean(np.cos(r)))) % 360.0)
+
+
+def _or_default(v, default):
+    return default if v is None else v
+
+
 def openmeteo_daily_to_twin(daily: Dict[str, List[Any]]) -> List[Weather]:
     """Convert ``fetch_daily_forecast`` output into twin weather dicts."""
     dates = daily.get("dates", [])
@@ -49,7 +64,7 @@ def openmeteo_daily_to_twin(daily: Dict[str, List[Any]]) -> List[Weather]:
             "humidity": round((rh_max + rh_min) / 2.0, 1),
             "precipitation": round(rain, 2),
             "wind_speed": round(col("windspeed_10m_max", i, DEFAULT_WEATHER["wind_speed"]), 1),
-            "wind_direction": DEFAULT_WEATHER["wind_direction"],
+            "wind_direction": round(col(WIND_DIR, i, DEFAULT_WEATHER["wind_direction"]), 1),  # from, deg
             "precipitation_probability": 90.0 if rain > 1.0 else 15.0,
             "et0": round(col("et0_fao_evapotranspiration", i, 4.5), 2),
             **({k: v for k, v in wet[dates[i]].items()} if dates[i] in wet and len(
@@ -98,7 +113,7 @@ def _fetch_openmeteo_daily(lat: float, lon: float, days: int, timeout: float = 5
     resp = requests.get(BASE_URL, timeout=timeout, params={
         "latitude": lat,
         "longitude": lon,
-        "daily": ",".join(DAILY_VARS),
+        "daily": ",".join(list(DAILY_VARS) + [WIND_DIR]),
         "hourly": "temperature_2m,relative_humidity_2m,precipitation",   # leaf wetness (disease_risk.py)
         "forecast_days": min(16, max(1, days)),
         "timezone": "auto",
@@ -106,7 +121,7 @@ def _fetch_openmeteo_daily(lat: float, lon: float, days: int, timeout: float = 5
     resp.raise_for_status()
     js = resp.json()
     daily = js.get("daily", {})
-    return {"dates": daily.get("time", []), **{v: daily.get(v, []) for v in DAILY_VARS},
+    return {"dates": daily.get("time", []), **{v: daily.get(v, []) for v in list(DAILY_VARS) + [WIND_DIR]},
             "hourly": js.get("hourly", {})}
 
 
@@ -170,6 +185,7 @@ def _ensemble_daily(hourly: Dict[str, List[Any]]) -> List[List[Weather]]:
             key = var if m == "00" else f"{var}_member{m}"
             return hourly.get(key) or []
         temp, rh, rain, wind = col("temperature_2m"), col("relative_humidity_2m"), col("precipitation"), col("wind_speed_10m")
+        wdir = col("wind_direction_10m")
         if not temp:
             continue
         wet = wetness_from_hourly(times, temp, rh, rain)
@@ -182,7 +198,9 @@ def _ensemble_daily(hourly: Dict[str, List[Any]]) -> List[List[Weather]]:
             days.append({"temperature": round(mean(temp), 2), "humidity": round(mean(rh), 1),
                          "precipitation": round(float(sum((rain[i] or 0.0) for i in idx if i < len(rain))), 2),
                          "wind_speed": round(float(max((wind[i] or 0.0) for i in idx if i < len(wind))), 1),
-                         "wind_direction": DEFAULT_WEATHER["wind_direction"], **wet.get(d, {})})
+                         "wind_direction": round(_or_default(_circular_mean_deg(
+                             [wdir[i] for i in idx if i < len(wdir)]), DEFAULT_WEATHER["wind_direction"]), 1),
+                         **wet.get(d, {})})
         if days:
             out.append(days)
     return out
@@ -203,7 +221,7 @@ def get_ensemble(lat: float, lon: float, days: int, members: int = 8, source: st
             if key not in _ENSEMBLE_CACHE:
                 r = requests.get(ENSEMBLE_URL, timeout=15, params={
                     "latitude": lat, "longitude": lon, "models": ENSEMBLE_MODEL, "forecast_days": 15,
-                    "hourly": "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m",
+                    "hourly": "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,wind_direction_10m",
                     "timezone": "auto"})
                 r.raise_for_status()
                 if len(_ENSEMBLE_CACHE) > 16:

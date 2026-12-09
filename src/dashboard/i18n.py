@@ -27,6 +27,7 @@ T = {
     "nav_overview": {"en": "Live twin & drones", "ta": "நேரலை இரட்டை & ட்ரோன்கள்"},
     "nav_leafcheck": {"en": "Leaf disease check", "ta": "இலை நோய் சோதனை"},
     "nav_fielddata": {"en": "Field measurements", "ta": "வயல் அளவீடுகள்"},
+    "nav_region": {"en": "Village & region", "ta": "கிராமம் & பகுதி"},
     "nav_validation": {"en": "Validation & trials", "ta": "சரிபார்ப்பு & சோதனைகள்"},
     "grp_Home": {"en": "Home", "ta": "முகப்பு"},
     "grp_Workflow": {"en": "Workflow", "ta": "பணிப்படிகள்"},

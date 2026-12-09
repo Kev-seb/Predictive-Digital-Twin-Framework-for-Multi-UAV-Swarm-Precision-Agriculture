@@ -64,6 +64,7 @@ NAV: list[tuple[str, list[Page]]] = [
         Page("overview", "Live twin & drones", ":material/space_dashboard:", None, "Live mission control for the field twin"),
         Page("leafcheck", "Leaf disease check", ":material/local_florist:", None, "Photo of a leaf: likely disease"),
         Page("fielddata", "Field measurements", ":material/straighten:", None, "Ground truth and field sensors"),
+        Page("region", "Village & region", ":material/travel_explore:", None, "Neighbouring fields and disease spread"),
         Page("swarm", "Swarm operations", ":material/scatter_plot:", 12, "Fleet planning and missions"),
         Page("uav", "UAV control center", ":material/flight:", 11, "Live single-drone control"),
         Page("livefield", "Live field mode", ":material/sensors:", 14, "Real-time field feed"),
@@ -82,8 +83,8 @@ NEEDS_FIELD = set(WORKFLOW_KEYS[1:]) | {"temporal", "reconstruction"}
 # Who sees what. Researcher (default) sees everything; a farmer gets a short, simple menu.
 ROLES = {"farmer": "role_farmer", "agronomist": "role_agronomist", "research": "role_research"}
 ROLE_PAGES = {
-    "farmer": ["farm", "upload", "leafcheck", "optimizer", "overview"],
-    "agronomist": ["farm"] + WORKFLOW_KEYS + ["overview", "leafcheck", "fielddata", "swarm", "uav", "livefield"],
+    "farmer": ["farm", "upload", "leafcheck", "optimizer", "overview", "region"],
+    "agronomist": ["farm"] + WORKFLOW_KEYS + ["overview", "leafcheck", "fielddata", "region", "swarm", "uav", "livefield"],
     "research": None,
 }
 ROLE_HOME = {"farmer": "farm", "agronomist": "farm", "research": "upload"}

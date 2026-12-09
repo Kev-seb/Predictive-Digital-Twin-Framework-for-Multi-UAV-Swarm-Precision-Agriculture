@@ -92,6 +92,7 @@ from src.twin_core import disease_risk
 from src.twin_core import water
 from src.twin_core import season
 from src.twin_core import as_applied
+from src.twin_core import region as rg
 from src.twin_core.decisions import scouting_targets, spray_options, zone_risk
 from src.twin_core import mavlink_mission as mm
 from src.twin_core.virtual_field import VirtualField, serpentine_waypoints
@@ -205,6 +206,15 @@ class FieldFromImage(BaseModel):
     growth_stage: Optional[str] = None
     mode: Literal["new", "update"] = Field(
         "new", description="'new' field, or 'update': a new flight of the loaded field, assimilated by the twin")
+
+
+class RegionFieldIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    lat: float = Field(..., ge=-90, le=90)
+    lon: float = Field(..., ge=-180, le=180)
+    area_ha: float = Field(1.0, gt=0, le=1000)
+    severity: Optional[float] = Field(None, ge=0, le=1, description="fraction of the crop with lesions; None = unknown")
+    disease: Literal["blast", "brown_spot", "sheath_blight"] = "blast"
 
 
 class SimAdvance(BaseModel):
@@ -522,9 +532,21 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
                 "zone": zones[np.ix_(r_idx, c_idx)].ravel().astype(int).tolist(),
                 "anomalies": anomalies,
                 "pending_sprays": [p["zone_id"] for p in ctx["pending_interventions"]],
+                **canopy_layer(twin, flat),
                 **truth_layers(flat),
                 **forecast_layers(flat),
             }
+
+    def canopy_layer(twin, flat) -> Dict[str, Any]:
+        """Measured canopy height (m) from a photogrammetry DSM, for the 3D scene; absent = use NDVI."""
+        ch = ctx.get("canopy_height")
+        if not ch or ch["twin"] is not twin:
+            return {}
+        a = ch["grid"]
+        r_idx = (np.arange(UE5_GRID) * a.shape[0] // UE5_GRID) + a.shape[0] // (2 * UE5_GRID)
+        c_idx = (np.arange(UE5_GRID) * a.shape[1] // UE5_GRID) + a.shape[1] // (2 * UE5_GRID)
+        return {"canopy_height_m": flat(a[np.ix_(r_idx, c_idx)]),
+                "lodging": flat(ch["lodging"][np.ix_(r_idx, c_idx)].astype(float))}
 
     def new_metrics() -> Dict[str, Any]:
         return {"scout_missions": 0, "spray_missions": 0, "flight_s": 0.0, "fungicide_kg": 0.0,
@@ -1570,6 +1592,106 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
                                   "applied": "now (1 day stepped)" if apply_now else "with the next simulated day"}
         return {**ctx["as_applied_last"], "target_zones": targets,
                 "coverage": np.round(cov.astype(np.float64), 3).tolist()}
+
+    # ---------------- 3D canopy from photogrammetry ----------------
+    @app.post("/twin/canopy-height", summary="A photogrammetry DSM (+ optional bare-field DTM): measured crop height")
+    async def twin_canopy_height(dsm: UploadFile = File(...), dtm: Optional[UploadFile] = File(None)):
+        import tempfile
+        from src.spatial import canopy_height as chm
+        twin = get_twin()
+        paths = []
+        try:
+            for f in (dsm, dtm):
+                if f is None:
+                    paths.append(None)
+                    continue
+                with tempfile.NamedTemporaryFile(suffix=".tif", delete=False) as tmp:
+                    tmp.write(await f.read())
+                paths.append(tmp.name)
+            grid, lodging, rep = chm.from_files(paths[0], paths[1], twin.state.grid.rows, twin.state.grid.cols,
+                                                twin.state.growth_stage)
+        except Exception as e:
+            raise HTTPException(400, f"Could not read the elevation model: {e}")
+        ctx["canopy_height"] = {"twin": twin, "grid": grid, "lodging": lodging, "report": rep,
+                                "file": dsm.filename}
+        ctx["field_version"] = ctx.get("field_version", 0) + 1          # UE5 re-reads the field
+        notify_field_listeners()
+        return {"file": dsm.filename, **rep, "height_m": np.round(grid.astype(np.float64), 3).tolist()}
+
+    @app.get("/twin/canopy-height", summary="The last measured canopy height report")
+    def twin_canopy_height_get():
+        ch = ctx.get("canopy_height")
+        if not ch or ch["twin"] is not get_twin():
+            return {"available": False}
+        return {"available": True, "file": ch["file"], **ch["report"],
+                "height_m": np.round(ch["grid"].astype(np.float64), 3).tolist()}
+
+    # ---------------- village / region: cross-farm disease spread ----------------
+    def region_store() -> rg.RegionStore:
+        if ctx.get("region") is None:
+            twin = get_twin()
+            ctx["region"] = rg.RegionStore(twin.storage_dir.parent / "region_fields.json"
+                                           if twin.storage_dir else None)
+        return ctx["region"]
+
+    def region_fields(include_saved: bool) -> List[rg.RegionField]:
+        twin = get_twin()
+        g = twin.state.grid
+        lat, lon = g.center_latlon()
+        fungus = np.asarray(twin.state.mean["fungus"], dtype=np.float64)
+        live = rg.RegionField(id="live", name=(ctx.get("user_field") or {}).get("name", "This field (live twin)"),
+                              lat=lat, lon=lon, area_ha=g.rows * g.cols * g.cell_size_m ** 2 / 10_000.0,
+                              severity=round(float(np.mean(fungus > 0.2)), 3), source="live twin")
+        out = [live]
+        if include_saved:
+            try:
+                from src.storage import field_store
+                for f in field_store.list_fields():
+                    if f.get("lat") is None or f.get("lon") is None:
+                        continue
+                    if rg.distance_bearing(lat, lon, f["lat"], f["lon"])[0] < 100:      # the live field itself
+                        continue
+                    area = (f["width_m"] * f["height_m"] / 10_000.0) if f.get("width_m") and f.get("height_m") else 1.0
+                    out.append(rg.RegionField(id=f"saved{f['id']}", name=f["name"], lat=f["lat"], lon=f["lon"],
+                                              area_ha=area, severity=None, source="saved field"))
+            except Exception:
+                pass
+        out.extend(region_store().fields.values())
+        return out
+
+    @app.get("/region", summary="Fields in the village / block with cross-farm disease-spread warnings")
+    def region_view(days: int = 3, weather_source: Optional[str] = None, include_saved: bool = True):
+        twin = get_twin()
+        days = max(1, min(days, 7))
+        source = weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        weather, used = forecast(source, days, twin.state.sim_day + 1)
+        risk = disease_risk.outlook(weather)
+        worst = max(risk["diseases"], key=lambda d: d["peak"]) if risk["diseases"] else None
+        fields = region_fields(include_saved)
+        for f in fields:
+            f.weather_risk = worst["level"] if worst else None
+        rows = rg.warnings(fields, weather)
+        return {"fields": rows, "warnings": sum(r["warning"] for r in rows),
+                "wind": [{"from_deg": w.get("wind_direction"), "speed_kmh": w.get("wind_speed")} for w in weather],
+                "weather_source": used, "weather_risk": worst["level"] if worst else None,
+                "weather_risk_disease": worst["disease"] if worst else None,
+                "model": {"kernel": f"(1 + d/{rg.D0_M:.0f} m)^-{rg.B}", "reference":
+                          "1.0 = a 1 ha field at 10% severity, 500 m directly upwind",
+                          "calibrated": False}}
+
+    @app.post("/region/fields", summary="Add or update a neighbour field / disease report")
+    def region_add(req: RegionFieldIn):
+        try:
+            f = region_store().upsert(req.name, req.lat, req.lon, req.area_ha, req.severity, req.disease)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"id": f.id, "name": f.name}
+
+    @app.delete("/region/fields/{fid}", summary="Remove a neighbour field")
+    def region_remove(fid: str):
+        if not region_store().remove(fid):
+            raise HTTPException(404, f"No region field '{fid}'")
+        return {"removed": fid}
 
     # ---------------- IoT sensors ----------------
     @app.post("/sensors/register", summary="Register a field sensor (water tube, soil moisture probe)")

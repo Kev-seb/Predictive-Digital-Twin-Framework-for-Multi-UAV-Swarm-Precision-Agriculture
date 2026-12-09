@@ -160,6 +160,8 @@ def render() -> None:
                 else:
                     st.warning(r.get("reason", "Not assimilated"))
         with st.container(border=True):
+            canopy_panel()
+        with st.container(border=True):
             st.subheader("Field sensors")
             try:
                 sensors = _get("/sensors", timeout=5)["sensors"]
@@ -179,3 +181,56 @@ def render() -> None:
                     st.line_chart(pd.DataFrame(long), x="t", y="value", color="sensor", height=200)
             if st.button("Refresh", icon=":material/refresh:", key="gt_refresh"):
                 st.rerun()
+
+
+def canopy_panel() -> None:
+    """Measured crop height from a photogrammetry DSM: drives the 3D scene and flags lodging."""
+    st.subheader("Crop height (3D)")
+    st.caption("Upload the DSM that OpenDroneMap / Pix4D / Metashape made from an RGB flight. Crop height = DSM "
+               "minus ground: best with a DTM from a bare-field flight before transplanting, otherwise a level "
+               "ground plane is fitted through bunds and gaps. The Unreal scene then grows each cell to its "
+               "measured height; after flowering, cells far below the field's height are flagged as lodged.")
+    dsm = st.file_uploader("DSM (GeoTIFF, metres)", type=["tif", "tiff"], key="chm_dsm")
+    dtm = st.file_uploader("DTM / bare-field DSM (optional)", type=["tif", "tiff"], key="chm_dtm")
+    if dsm is not None and st.button("Measure crop height", icon=":material/height:", key="chm_go"):
+        import requests
+        from src.dashboard.overview import API
+        files = {"dsm": (dsm.name, dsm.getvalue(), "image/tiff")}
+        if dtm is not None:
+            files["dtm"] = (dtm.name, dtm.getvalue(), "image/tiff")
+        with st.spinner("Reading the elevation model..."):
+            try:
+                r = requests.post(f"{API}/twin/canopy-height", files=files, timeout=300)
+                st.session_state["chm_result"] = r.json() if r.ok else {"error": r.text[:300]}
+            except Exception as e:
+                st.session_state["chm_result"] = {"error": str(e)}
+    r = st.session_state.get("chm_result")
+    if not r:
+        try:
+            r = _get("/twin/canopy-height", timeout=5)
+            r = r if r.get("available") else None
+        except Exception:
+            r = None
+    if not r:
+        return
+    if r.get("error"):
+        st.warning(r["error"])
+        return
+    c = st.columns(3)
+    c[0].metric("Median height", f"{r['median_m']:.2f} m",
+                help=f"Expected for the stage: {r['expected_m']} m" if r.get("expected_m") else None)
+    c[1].metric("Uniformity (CV)", f"{r['cv_pct']:.0f}%")
+    c[2].metric("Likely lodged", f"{r['lodging_pct']:.0f}%")
+    if r.get("vs_expected") and r["vs_expected"] != "as expected":
+        st.info(f"The crop is {r['vs_expected']} for its growth stage (expected {r['expected_m'][0]:.2f}-"
+                f"{r['expected_m'][1]:.2f} m).")
+    if r.get("warning"):
+        st.warning(r["warning"])
+    import plotly.express as px
+    fig = px.imshow(np.asarray(r["height_m"]), color_continuous_scale="YlGn", origin="upper",
+                    labels={"color": "m"}, aspect="equal")
+    fig.update_layout(height=260, margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor="rgba(0,0,0,0)",
+                      xaxis_visible=False, yaxis_visible=False)
+    st.plotly_chart(fig, use_container_width=True)
+    st.caption(f"Ground: {r.get('method')}" + (f", ground fit RMSE {r['ground_rmse_m']:.2f} m"
+                                               if r.get("ground_rmse_m") is not None else ""))

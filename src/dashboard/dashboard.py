@@ -833,6 +833,9 @@ if PAGE == "fielddata":
 if PAGE == "validation":
     from src.dashboard import validation as _val
     _val.render_page()
+if PAGE == "region":
+    from src.dashboard import region as _region
+    _region.render()
 
 
 # ══════════════════════════════════════════════════════════════

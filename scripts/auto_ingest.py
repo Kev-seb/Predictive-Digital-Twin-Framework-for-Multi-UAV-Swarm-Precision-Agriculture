@@ -132,6 +132,11 @@ def main(argv=None) -> int:
     ap.add_argument("--interval", type=float, default=30.0, help="seconds between folder checks")
     ap.add_argument("--once", action="store_true", help="process the folder once and exit")
     a = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):        # Windows consoles (cp1252) cannot print the API's arrows
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     if not a.watch.is_dir():
         ap.error(f"{a.watch} is not a folder")
     kw = dict(growth_stage=a.growth_stage, panel_box=a.panel_box, panel_reflectance=a.panel_reflectance)
