@@ -78,7 +78,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -87,10 +87,15 @@ from src.twin_core import LAYERS, DigitalTwin, FieldGrid
 from src.twin_core.ingest import bands_to_layers, ingest_multispectral, ingest_rgb_result
 from src.twin_core.swarm import Assignment, Fleet, allocate, sortie_groups, tasks_from_twin
 from src.twin_core import ground_truth as gt
+from src.twin_core import sentinel2 as s2
+from src.twin_core import disease_risk
+from src.twin_core import water
+from src.twin_core import season
+from src.twin_core import as_applied
 from src.twin_core.decisions import scouting_targets, spray_options, zone_risk
 from src.twin_core import mavlink_mission as mm
 from src.twin_core.virtual_field import VirtualField, serpentine_waypoints
-from src.twin_core.weather_feed import get_weather, synthetic_weather
+from src.twin_core.weather_feed import get_ensemble, get_weather, synthetic_weather
 
 FORECAST_DAYS = 7
 BLANKET_DOSE_L_PER_HA = 25.0      # conventional whole-field fungicide spraying, per application
@@ -298,6 +303,9 @@ class SprayDecisionRequest(BaseModel):
     samples:           int = Field(8, ge=2, le=32)
     product_l_ha:      float = Field(1.0, gt=0.0, le=10.0, description="formulated fungicide, L/ha")
     weather_source:    Optional[WeatherSource] = None
+    ensemble:          bool = Field(True, description="pair each draw with an ensemble weather member")
+    risk:              Literal["neutral", "averse"] = Field(
+        "neutral", description="neutral = best expected gain; averse = best mean of the worst 20% (CVaR-20)")
 
 
 class GroundTruthRow(BaseModel):
@@ -326,6 +334,26 @@ class SensorReading(BaseModel):
     sensor_id: str
     value:     float
     timestamp: Optional[float] = Field(None, description="unix seconds; default now")
+
+
+class Sentinel2Request(BaseModel):
+    days_back: int = Field(20, ge=1, le=90)
+    max_cloud: float = Field(60.0, ge=0.0, le=100.0, description="scene cloud cover limit, %")
+    min_clear: float = Field(0.5, gt=0.0, le=1.0, description="share of the field that must be cloud-free")
+
+
+class IrrigationRequest(BaseModel):
+    horizon_days:  int = Field(21, ge=3, le=60)
+    threshold_cm:  float = Field(-15.0, ge=-40.0, le=0.0, description="AWD re-flood level (field water tube)")
+    pump_rs_per_ha_mm: float = Field(20.0, ge=0.0, le=500.0)
+    weather_source: Optional[WeatherSource] = None
+
+
+class SeasonPlanRequest(BaseModel):
+    max_weeks:        int = Field(12, ge=1, le=26)
+    samples:          int = Field(3, ge=1, le=8)
+    fungus_threshold: float = Field(0.2, ge=0.0, le=1.0)
+    weather_source:   Optional[WeatherSource] = None
 
 
 class StageRequest(BaseModel):
@@ -1064,6 +1092,9 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
                  for p in ctx["pending_interventions"]]
         ctx["pending_interventions"] = []
         plan += flown
+        # As-applied spray maps (logs of real flights) since the last advance, applied where the spray landed.
+        applied_maps = ctx.pop("pending_coverage", [])
+        plan += applied_maps
         actual = vf.advance(req.days, weather, plan)        # truth gets the real weather
         result = twin.step(days=req.days, weather=weather, interventions=plan)  # twin gets the forecast
         record_error()
@@ -1493,6 +1524,53 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
         return {"rows": ctx.get("ground_truth", []), "yield_check": ctx.get("yield_check"),
                 "kinds": gt.KINDS}
 
+    @app.post("/twin/sentinel2", summary="Assimilate the newest clear Sentinel-2 scene over the field")
+    def twin_sentinel2(req: Sentinel2Request):
+        twin = get_twin()
+        try:
+            found = s2.latest_clear(twin.state.grid, req.days_back, req.max_cloud, req.min_clear)
+        except Exception as e:
+            raise HTTPException(502, f"Sentinel-2 catalogue or imagery unavailable: {e}")
+        if found["scene"] is None:
+            return {"assimilated": False, "reason": "no scene with enough clear sky over the field",
+                    "tried": found["tried"]}
+        out = s2.assimilate_scene(twin, found["scene"], ctx.setdefault("s2_bias", {}))
+        ctx.setdefault("s2_scenes", []).append({k: out.get(k) for k in ("scene", "date", "clear_fraction",
+                                                                       "bias_removed", "ndvi_mean_scene")})
+        return {**out, "tried": found["tried"]}
+
+    @app.get("/twin/sentinel2", summary="Sentinel-2 scenes assimilated so far")
+    def twin_sentinel2_list():
+        return {"scenes": ctx.get("s2_scenes", []), "bias": ctx.get("s2_bias", {})}
+
+    @app.post("/twin/as-applied", summary="A spray log (CSV or ArduPilot .bin): apply it where the spray landed")
+    async def twin_as_applied(file: UploadFile = File(...), swath_m: float = 5.0, label_rate_l_ha: float = 25.0,
+                              pump_channel: int = 9, pwm_on: int = 1300, apply_now: bool = False):
+        twin = get_twin()
+        data = await file.read()
+        try:
+            if file.filename.lower().endswith(".bin"):
+                import tempfile
+                with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tmp:
+                    tmp.write(data)
+                fixes = as_applied.read_dataflash(tmp.name, pump_channel, pwm_on)
+            else:
+                fixes = as_applied.read_csv(data.decode("utf-8", "replace"), label_rate_l_ha)
+        except Exception as e:
+            raise HTTPException(400, f"Could not read the log: {e}")
+        cov = as_applied.coverage_map(fixes, twin.state.grid, swath_m)
+        targets = [t.zone_id for t in tasks_from_twin(twin, "spray", get_fleet().frame, get_fleet().spec)]
+        report = as_applied.compare(cov, twin.zone_labels, targets)
+        iv = as_applied.intervention(cov)
+        if apply_now:
+            twin.step(days=1, interventions=[iv])
+        else:
+            ctx.setdefault("pending_coverage", []).append(iv)
+        ctx["as_applied_last"] = {"file": file.filename, "fixes": len(fixes), **report,
+                                  "applied": "now (1 day stepped)" if apply_now else "with the next simulated day"}
+        return {**ctx["as_applied_last"], "target_zones": targets,
+                "coverage": np.round(cov.astype(np.float64), 3).tolist()}
+
     # ---------------- IoT sensors ----------------
     @app.post("/sensors/register", summary="Register a field sensor (water tube, soil moisture probe)")
     def sensors_register(req: SensorRegister):
@@ -1559,11 +1637,47 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
             _check_zones(twin, [Intervention(zone_id=z, type="Fungicide Spray") for z in req.zones])
         source = req.weather_source or ("auto" if ctx.get("user_field") else "synthetic")
         weather, used = forecast(source, req.horizon_days, twin.state.sim_day + 1)
+        members = None
+        if req.ensemble:
+            lat, lon = twin.state.grid.center_latlon()
+            members, used = get_ensemble(lat, lon, req.horizon_days, members=req.samples,
+                                         source="synthetic" if source == "synthetic" else "auto",
+                                         start_day=twin.state.sim_day + 1)
         out = spray_options(twin, lambda t: expected_harvest_t_ha(t), weather, zones=req.zones,
                             threshold=req.fungus_threshold, min_infected_frac=req.min_infected_frac,
                             delays=req.delays, horizon_days=req.horizon_days, samples=req.samples,
-                            product_l_ha=req.product_l_ha)
+                            product_l_ha=req.product_l_ha, weather_members=members, risk=req.risk)
         return {**out, "weather_source": used}
+
+    @app.post("/twin/irrigation-plan", summary="Continuous flooding vs AWD: water saved, yield, next irrigation per zone")
+    def twin_irrigation_plan(req: IrrigationRequest):
+        twin = get_twin()
+        source = req.weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        weather, used = forecast(source, req.horizon_days, twin.state.sim_day + 1)
+        out = water.compare(twin, weather, lambda t: expected_harvest_t_ha(t), req.horizon_days,
+                            req.threshold_cm, req.pump_rs_per_ha_mm)
+        return {**out, "weather_source": used}
+
+    @app.post("/twin/season-plan", summary="Week-by-week nitrogen and fungicide plan to harvest (rollout on the twin)")
+    def twin_season_plan(req: SeasonPlanRequest):
+        twin = get_twin()
+        source = req.weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        lat, lon = twin.state.grid.center_latlon()
+        members, used = get_ensemble(lat, lon, 15, members=req.samples,
+                                     source="synthetic" if source == "synthetic" else "auto",
+                                     start_day=twin.state.sim_day + 1)
+        out = season.plan(twin, lambda t: expected_harvest_t_ha(t), members, req.max_weeks, req.samples,
+                          req.fungus_threshold)
+        return {**out, "weather_source": used + " + seasonal synthetic after day 15"}
+
+    @app.get("/twin/disease-risk", summary="Blast, brown spot and sheath blight risk from leaf wetness")
+    def twin_disease_risk(days: int = 7, weather_source: Optional[str] = None):
+        twin = get_twin()
+        source = weather_source or ("auto" if ctx.get("user_field") else "synthetic")
+        weather, used = forecast(source, max(1, min(days, 16)), twin.state.sim_day + 1)
+        canopy = float(np.nanmean(twin.state.mean["ndvi"])) >= 0.6     # sheath blight needs a closed canopy
+        return {**disease_risk.outlook(weather, canopy_closed=canopy), "weather_source": used,
+                "canopy_closed": canopy}
 
     @app.get("/twin/scouting-targets", summary="Zones where scouting would change the spray decision most")
     def twin_scouting_targets(fungus_threshold: float = 0.2):

@@ -75,15 +75,22 @@ def spray_options(
     samples: int = 8,
     prices: Prices = Prices(),
     product_l_ha: float = 1.0,
+    weather_members: Optional[List[Sequence[Dict[str, Any]]]] = None,
+    risk: str = "neutral",
 ) -> Dict[str, Any]:
     """
     Compare spraying ``zones`` after each delay in ``delays`` (0 = tomorrow,
     the first forecast day) against not spraying. ``harvest_fn(twin)`` gives
     the expected harvest in t/ha; ``weather`` is the forecast, day 1 first.
+
+    ``weather_members``: an ensemble forecast. Draw k then pairs disease shift k
+    with member k, so the spread covers both what the twin is unsure of and what
+    the weather may do. ``risk``: "neutral" ranks options by expected gain,
+    "averse" by CVaR-20 (the mean gain over the worst 20 % of draws).
     """
-    risk = zone_risk(twin, threshold)
+    zrisk = zone_risk(twin, threshold)
     if zones is None:
-        zones = [r["zone_id"] for r in risk if r["infected_share"] >= min_infected_frac]
+        zones = [r["zone_id"] for r in zrisk if r["infected_share"] >= min_infected_frac]
     zones = [int(z) for z in zones]
     grid = twin.state.grid
     cell_ha = grid.cell_size_m ** 2 / 10_000.0
@@ -92,11 +99,11 @@ def spray_options(
     cost = spray_ha * (product_l_ha * prices.fungicide_rs_l + prices.drone_rs_acre / ACRE_HA)
     rs_per_t = 10.0 * prices.paddy_rs_quintal
     weather = list(weather)[:horizon_days]
-    base = {"zones": zones, "zone_risk": risk, "spray_area_ha": round(spray_ha, 3),
+    base = {"zones": zones, "zone_risk": zrisk, "spray_area_ha": round(spray_ha, 3),
             "field_area_ha": round(field_ha, 3), "horizon_days": horizon_days, "samples": samples,
             "spray_cost_rs": round(cost, 0)}
     if not zones:
-        return {**base, "options": [], "scout_first": False,
+        return {**base, "options": [], "scout_first": False, "risk": risk, "weather_members": len(weather_members or []),
                 "recommendation": {"option": "no spray", "text": "No zone is likely above the spray "
                                    "threshold. Do not spray; keep scouting on schedule."}}
 
@@ -106,26 +113,45 @@ def spray_options(
     mu = twin.state.mean["fungus"].astype(np.float64)
     sd = np.sqrt(np.maximum(twin.state.var["fungus"].astype(np.float64), 0.0))
 
-    def run(day: Optional[int], z: float) -> float:
+    members = [list(m)[:horizon_days] for m in (weather_members or [])]
+    rng = np.random.default_rng(0)
+    if members:
+        shifts = rng.permutation(shifts)     # decorrelate disease draws from the member order
+
+    def run(day: Optional[int], k: int) -> float:
         f = twin.fork()
-        f.state.mean["fungus"] = np.clip(mu + z * sd, 0.0, 1.0).astype(np.float32)
+        f.state.mean["fungus"] = np.clip(mu + shifts[k] * sd, 0.0, 1.0).astype(np.float32)
         plan = [] if day is None else [{"day": day, "zone_id": zid, "type": "Fungicide Spray"} for zid in zones]
-        f.step(days=horizon_days, weather=weather or None, interventions=plan)
+        w = members[k % len(members)] if members else weather
+        f.step(days=horizon_days, weather=w or None, interventions=plan)
         return harvest_fn(f)
 
-    none_h = np.array([run(None, z) for z in shifts])
+    def cvar(g: np.ndarray, q: float = 0.2) -> float:
+        k = max(1, int(math.ceil(q * len(g))))
+        return float(np.sort(g)[:k].mean())
+
+    none_h = np.array([run(None, k) for k in range(samples)])
     options = []
     for delay in delays:
         day = int(delay) + 1
-        w = _weather_on(weather, day)
-        rain = float(w.get("precipitation", 0.0))
-        wind = float(w.get("wind_speed", 0.0)) / WEATHER_WIND_KMH
+        if members:
+            days_w = [_weather_on(m, day) for m in members]
+            rains = np.array([float(x.get("precipitation", 0.0)) for x in days_w])
+            winds = np.array([float(x.get("wind_speed", 0.0)) for x in days_w]) / WEATHER_WIND_KMH
+            rain, wind = float(np.median(rains)), float(np.median(winds))
+            p_rain = float((rains > RAIN_SPRAY_MAX_MM).mean())
+        else:
+            w = _weather_on(weather, day)
+            rain = float(w.get("precipitation", 0.0))
+            wind = float(w.get("wind_speed", 0.0)) / WEATHER_WIND_KMH
+            p_rain = float(rain > RAIN_SPRAY_MAX_MM)
         notes = []
-        if rain > RAIN_SPRAY_MAX_MM:
-            notes.append(f"{rain:.0f} mm of rain forecast that day (wash-off)")
+        if p_rain >= 0.5:
+            notes.append(f"heavy rain likely that day ({p_rain * 100:.0f}% of forecasts, wash-off)"
+                         if members else f"{rain:.0f} mm of rain forecast that day (wash-off)")
         if wind > SPRAY_WIND_MAX_M_S:
             notes.append(f"wind {wind:.1f} m/s is above the {SPRAY_WIND_MAX_M_S:.0f} m/s spray limit")
-        h = np.array([run(day, z) for z in shifts])
+        h = np.array([run(day, k) for k in range(samples)])
         gain = (h - none_h) * field_ha * rs_per_t - cost
         label = "spray tomorrow" if delay == 0 else f"spray in {delay + 1} days"
         options.append({"option": label, "day": day, "feasible": not notes, "notes": notes,
@@ -134,16 +160,18 @@ def spray_options(
                         "gain_rs": round(float(gain.mean()), 0),
                         "gain_rs_p10": round(float(np.percentile(gain, 10)), 0),
                         "gain_rs_p90": round(float(np.percentile(gain, 90)), 0),
+                        "gain_rs_cvar20": round(cvar(gain), 0), "p_heavy_rain": round(p_rain, 2),
                         "p_better_than_none": round(float((gain > 0).mean()), 3)})
     no_spray = {"option": "no spray", "harvest_t_ha": round(float(none_h.mean()), 3), "gain_rs": 0.0}
 
     feasible = [o for o in options if o["feasible"]]
-    best = max(feasible, key=lambda o: o["gain_rs"], default=None)
+    score = "gain_rs_cvar20" if risk == "averse" else "gain_rs"
+    best = max(feasible, key=lambda o: o[score], default=None)
     scout_first = False
     if best is None:
         rec = {"option": "wait", "text": "No spray day in the forecast window is flyable: "
                + "; ".join(n for o in options for n in o["notes"]) + "."}
-    elif best["gain_rs"] <= 0:
+    elif best[score] <= 0:
         rec = {"option": "no spray", "text": f"Spraying costs about Rs {cost:,.0f} and is not expected to pay back "
                f"(best case {best['option']}: Rs {best['gain_rs']:,.0f})."}
     else:
@@ -154,6 +182,8 @@ def spray_options(
         if others and best["day"] == min(o["day"] for o in feasible):
             later = max(others, key=lambda o: o["gain_rs"])
             rec["text"] += f" Waiting ({later['option']}) loses about Rs {best['gain_rs'] - later['gain_rs']:,.0f}."
+        if risk == "averse":
+            rec["text"] += f" Chosen for its worst cases: in the worst 20% it still gains Rs {best['gain_rs_cvar20']:,.0f}."
         if best["p_better_than_none"] < 0.7:
             scout_first = True
             rec["text"] += " The twin is unsure: scout the flagged zones first."
@@ -162,4 +192,5 @@ def spray_options(
             o["notes"] = "; ".join(o["notes"])
         else:
             o["notes"] = ""
-    return {**base, "options": [no_spray, *options], "recommendation": rec, "scout_first": scout_first}
+    return {**base, "options": [no_spray, *options], "recommendation": rec, "scout_first": scout_first,
+            "risk": risk, "weather_members": len(members)}

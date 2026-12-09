@@ -20,7 +20,7 @@ import time
 import urllib.request
 
 API = f"http://{os.getenv('UAV_TWIN_API_HOST', '127.0.0.1')}:{os.getenv('UAV_TWIN_API_PORT', '8008')}"
-FULL_DEPTH_CM, DRY_TABLE_CM = 6.0, -25.0       # same anchors as src/twin_core/ground_truth.py
+FULL_DEPTH_CM, SAT_PER_CM = 6.0, 0.01          # same anchors as src/twin_core/ground_truth.py
 
 
 def call(path, body=None):
@@ -31,7 +31,7 @@ def call(path, body=None):
 
 
 def depth_from_moisture(m: float) -> float:
-    return (m - 0.6) / 0.4 * FULL_DEPTH_CM if m >= 0.6 else (1.0 - m / 0.6) * DRY_TABLE_CM
+    return (m - 0.6) / 0.4 * FULL_DEPTH_CM if m >= 0.6 else (m / 0.6 - 1.0) / SAT_PER_CM
 
 
 def main():

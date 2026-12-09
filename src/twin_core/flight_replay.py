@@ -285,9 +285,12 @@ def replay(flights: Sequence[FlightImages], make_twin: Callable[[FieldGrid], "Di
         t.state.mean["ndvi"][:] = ndvi_potential(t.params, 0.0)
         t._refresh_stress()
     day = transplant
+    samples: List[Dict[str, float]] = []     # per-cell forecast errors, for hybrid (physics + ML) models
+    seen = 0
     for f in field_flights:
         obs, counts = all_obs[f.flight_id]
         gap = (f.date - day).days
+        w = []
         if gap > 0:
             w = weather(day, f.date)
             twin.step(gap, w)
@@ -312,12 +315,21 @@ def replay(flights: Sequence[FlightImages], make_twin: Callable[[FieldGrid], "Di
                     "model_only_rmse": round(float(np.sqrt(np.mean((pred0 - zi) ** 2))), 4),
                     "observed_spread": round(float(np.std(zi)), 4),
                 })
+                if seen:      # the twin has assimilated at least one flight: its forecast error is informative
+                    var = np.array([twin.state.var["ndvi"][cells[i]] for i in inside])
+                    temp = float(np.mean([x.get("temperature", 28.0) for x in w])) if w else 28.0
+                    rain = float(np.sum([x.get("precipitation", 0.0) for x in w])) if w else 0.0
+                    for k in range(len(inside)):
+                        samples.append({"flight": f.flight_id, "pred": float(pred[k]), "model_only": float(pred0[k]),
+                                        "var": float(var[k]), "gap_days": float(gap), "gdd": float(twin.state.scalars.get("gdd", 0.0)),
+                                        "temp_mean": temp, "rain_sum": rain, "observed": float(zi[k])})
             raster = rasterize(grid, obs)
             row["cells_observed"] = int(np.isfinite(raster).sum())
             twin.observe_grid("ndvi", raster, source="multispectral", obs_var=obs_var)
+            seen += 1
         row["twin_growth_stage"] = twin.state.growth_stage
         per_flight.append(row)
         if on_flight:
             on_flight(row, twin, before, raster)
     return {"grid": grid.to_dict(), "transplant": transplant.isoformat(), "flights": per_flight,
-            "twin": twin, "model_only": model_only}
+            "twin": twin, "model_only": model_only, "samples": samples}

@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 
 import numpy as np
+import pandas as pd
 import streamlit as st
 
 from src.dashboard.ui_shell import C
@@ -142,7 +143,10 @@ def render() -> None:
     if msg:
         (st.success if msg[0] else st.error)(msg[1], icon=":material/sports_esports:")
     _live_panel(live)
+    _disease_outlook()
     _spray_decision()
+    _irrigation_plan()
+    _season_plan()
     _missions()
     st.markdown("<div style='height:.6rem'></div>", unsafe_allow_html=True)
     st.markdown("##### How the twin works")
@@ -297,6 +301,30 @@ MANUAL_CHECKS = [
 ]
 
 
+def _disease_outlook() -> None:
+    """7-day blast / brown spot / sheath blight risk from forecast leaf wetness."""
+    with st.expander("Disease risk, next 7 days", icon=":material/coronavirus:"):
+        try:
+            r = _get("/twin/disease-risk?days=7", timeout=20)
+        except Exception as e:
+            st.caption(f"Disease outlook unavailable: {e}")
+            return
+        colour = {"high": C["red"], "moderate": C["amber"], "low": C["accent"]}
+        cols = st.columns(len(r["diseases"]))
+        for col, d in zip(cols, r["diseases"]):
+            with col:
+                st.markdown(f"**{d['disease']}** <span style='color:{colour[d['level']]};font-weight:700'>"
+                            f"{d['level'].upper()}</span><br><span style='color:{C['muted']};font-size:.8rem'>"
+                            f"<i>{d['pathogen']}</i></span>", unsafe_allow_html=True)
+                st.bar_chart(pd.DataFrame({"risk": d["daily"]}, index=[f"D{i + 1}" for i in range(len(d["daily"]))]),
+                             height=110, color=colour[d["level"]])
+                if d["first_high_day"]:
+                    st.caption(f"High from day {d['first_high_day']}. {d['advice']}")
+        st.caption(f"Infection index from leaf-wetness hours and their temperature (generic infection model, "
+                   f"Magarey et al. 2005); wetness {r['wetness_source']}; weather: {r['weather_source']}. "
+                   f"Starting parameters: fit them to local disease records.")
+
+
 def _spray_decision() -> None:
     """Spray now, later or not at all: the twin runs each option forward under the forecast."""
     with st.expander("Should we spray? (twin decision)", icon=":material/balance:"):
@@ -304,10 +332,14 @@ def _spray_decision() -> None:
                    "plausible versions of the disease map (from its uncertainty), with and without spraying. "
                    "Gains are harvest value minus fungicide and drone hire, in ₹.")
         c1, c2 = st.columns([1, 3])
+        cautious = c2.toggle("Cautious (judge by the worst 20% of outcomes)", key="ov_spray_risk",
+                             help="Off: the option with the best expected gain. On: the best average over the "
+                                  "worst 20% of plausible outcomes (CVaR-20).")
         if c1.button("Compare spray options", icon=":material/compare_arrows:", key="ov_spray_dec", type="primary"):
             with st.spinner("Running the options on the twin..."):
                 try:
-                    st.session_state["ov_spray_decision"] = _post("/twin/spray-decision", {}, timeout=180)
+                    st.session_state["ov_spray_decision"] = _post(
+                        "/twin/spray-decision", {"risk": "averse" if cautious else "neutral"}, timeout=240)
                 except Exception as e:
                     st.session_state["ov_spray_decision"] = {"error": str(e)}
         res = st.session_state.get("ov_spray_decision")
@@ -323,6 +355,7 @@ def _spray_decision() -> None:
                      "Gain vs no spray (₹)": f"{o['gain_rs']:,.0f}",
                      "Likely range (₹)": f"{o['gain_rs_p10']:,.0f} to {o['gain_rs_p90']:,.0f}" if "gain_rs_p10" in o else "–",
                      "Chance it pays": f"{o['p_better_than_none'] * 100:.0f}%" if "p_better_than_none" in o else "–",
+                     "Worst 20% (₹)": f"{o['gain_rs_cvar20']:,.0f}" if "gain_rs_cvar20" in o else "–",
                      "Harvest (t/ha)": f"{o['harvest_t_ha']:.2f}",
                      "Weather that day": (f"{o['rain_mm']:.0f} mm, wind {o['wind_m_s']:.1f} m/s" if "rain_mm" in o else "–")
                                          + (f" ⚠️ {o['notes']}" if o.get("notes") else "")}
@@ -335,6 +368,73 @@ def _spray_decision() -> None:
         if res.get("scout_first"):
             st.info("Plan a scouting flight with **Only where the twin is unsure** below, then compare again.",
                     icon=":material/travel_explore:")
+
+
+def _irrigation_plan() -> None:
+    """Continuous flooding vs alternate wetting and drying, run on the twin."""
+    with st.expander("Irrigation: save water with AWD", icon=":material/water_drop:"):
+        st.caption("Alternate wetting and drying: let the water drop to 15 cm below the soil (field water tube), "
+                   "then re-flood; keep it flooded around flowering. Both ways are run on the twin.")
+        c1, c2 = st.columns(2)
+        thr = c1.slider("Re-flood when the water is this far below the soil (cm)", 5, 30, 15, key="ov_awd_thr")
+        pump = c2.number_input("Pumping cost (₹ per ha per mm)", 0.0, 200.0, 20.0, key="ov_awd_pump",
+                               help="1 mm on 1 ha is 10 m³. Free farm power: set 0.")
+        if st.button("Compare irrigation", icon=":material/water:", key="ov_awd_go"):
+            try:
+                st.session_state["ov_awd"] = _post("/twin/irrigation-plan",
+                                                   {"threshold_cm": -float(thr), "pump_rs_per_ha_mm": pump}, timeout=120)
+            except Exception as e:
+                st.session_state["ov_awd"] = {"error": str(e)}
+        r = st.session_state.get("ov_awd")
+        if not r:
+            return
+        if "error" in r:
+            st.error(r["error"])
+            return
+        m = st.columns(4)
+        m[0].metric("Water saved", f"{r['water_saved_pct']:.0f}%", f"{r['water_saved_m3']:,.0f} m³")
+        m[1].metric("Harvest, AWD", f"{r['awd']['harvest_t_ha']:.2f} t/ha",
+                    f"{r['awd']['harvest_t_ha'] - r['continuous']['harvest_t_ha']:+.2f}")
+        m[2].metric("Pumping saved", f"₹{r['pumping_saved_rs']:,.0f}")
+        m[3].metric("Net", f"₹{r['net_rs']:,.0f}")
+        st.info(r["recommendation"], icon=":material/lightbulb:")
+        due = [z for z in r["zones"] if z["next_irrigation_day"]]
+        if due:
+            st.dataframe([{"Zone": z["zone"], "Water level now (cm)": z["water_level_cm"],
+                           "Irrigate on day": z["next_irrigation_day"]} for z in sorted(due, key=lambda z: z["next_irrigation_day"])],
+                         hide_index=True, use_container_width=True)
+
+
+def _season_plan() -> None:
+    """Week-by-week nitrogen and fungicide plan to harvest."""
+    with st.expander("Season plan to harvest", icon=":material/event_note:"):
+        st.caption("Each week the twin tries doing nothing, nitrogen, fungicide or both, runs each to harvest "
+                   "under several weather futures, and keeps the most profitable; then it moves a week on and "
+                   "decides again. At most 3 sprays, 10+ days apart; at most 2 nitrogen splits.")
+        if st.button("Plan the season", icon=":material/calendar_month:", key="ov_season_go"):
+            with st.spinner("Planning on the twin (up to a minute)..."):
+                try:
+                    st.session_state["ov_season"] = _post("/twin/season-plan", {}, timeout=300)
+                except Exception as e:
+                    st.session_state["ov_season"] = {"error": str(e)}
+        r = st.session_state.get("ov_season")
+        if not r:
+            return
+        if "error" in r:
+            st.error(r["error"])
+            return
+        if not r.get("weeks"):
+            st.info(r.get("note", "Nothing to plan."))
+            return
+        st.success(r["summary"] + f" Planned inputs ₹{r['planned_cost_rs']:,.0f}.", icon=":material/check_circle:")
+        for w in r.get("warnings", []):
+            st.warning(w, icon=":material/science:")
+        label = {"none": "–", "nitrogen": "Nitrogen top-dress", "spray": "Fungicide", "nitrogen+spray": "Nitrogen + fungicide"}
+        st.dataframe([{"Week": w["week"], "Stage": w["stage"], "Action": label[w["action"]],
+                       "Gain (₹)": f"{w['expected_gain_rs']:,.0f}" if w["action"] != "none" else "",
+                       "Chance it pays": f"{w['chance_it_pays'] * 100:.0f}%" if w["action"] != "none" else "",
+                       "Zones flagged": ", ".join(map(str, w["flagged_zones"])) or "–"} for w in r["weeks"]],
+                     hide_index=True, use_container_width=True)
 
 
 def _missions() -> None:

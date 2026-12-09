@@ -148,6 +148,12 @@ def main(argv=None):
             if r["flight_id"] in maps:
                 before, measured, after = maps[r["flight_id"]]
                 save_map(out / f"flight_{r['flight_id']}.png", r, before, after, measured)
+    if result.get("samples"):       # per-cell forecast errors for research/12_hybrid_residual.py
+        import csv
+        with open(out / "samples.csv", "w", newline="") as fh:
+            wr = csv.DictWriter(fh, fieldnames=list(result["samples"][0]))
+            wr.writeheader()
+            wr.writerows(result["samples"])
     (out / "report.json").write_text(json.dumps(
         {"field": a.field, "weather": weather["source"], "transplant": result["transplant"],
          "grid": result["grid"], "flights": rows}, indent=2))

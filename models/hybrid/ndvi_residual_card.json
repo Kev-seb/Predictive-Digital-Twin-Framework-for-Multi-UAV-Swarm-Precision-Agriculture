@@ -1,0 +1,218 @@
+{
+  "samples": 18900,
+  "flights": 14,
+  "features": [
+    "pred",
+    "var",
+    "gap_days",
+    "gdd",
+    "temp_mean",
+    "rain_sum"
+  ],
+  "leave_one_field_out": {
+    "baselines": {
+      "constant_bias_rmse": 0.1493,
+      "climatology_rmse": 0.068
+    },
+    "ridge": {
+      "twin_rmse": 0.1832,
+      "hybrid_rmse": 0.0687,
+      "change_pct": -62.5,
+      "per_group": {
+        "F1": {
+          "twin": 0.1911,
+          "hybrid": 0.0851,
+          "n": 9450
+        },
+        "F2": {
+          "twin": 0.1749,
+          "hybrid": 0.0469,
+          "n": 9450
+        }
+      }
+    },
+    "boosting": {
+      "twin_rmse": 0.1832,
+      "hybrid_rmse": 0.0682,
+      "change_pct": -62.8,
+      "per_group": {
+        "F1": {
+          "twin": 0.1911,
+          "hybrid": 0.0842,
+          "n": 9450
+        },
+        "F2": {
+          "twin": 0.1749,
+          "hybrid": 0.0471,
+          "n": 9450
+        }
+      }
+    }
+  },
+  "leave_one_flight_out": {
+    "baselines": {
+      "constant_bias_rmse": 0.1584,
+      "climatology_rmse": 0.0681
+    },
+    "ridge": {
+      "twin_rmse": 0.1832,
+      "hybrid_rmse": 0.069,
+      "change_pct": -62.3,
+      "per_group": {
+        "F1_04": {
+          "twin": 0.415,
+          "hybrid": 0.0911,
+          "n": 1350
+        },
+        "F1_05": {
+          "twin": 0.1904,
+          "hybrid": 0.1112,
+          "n": 1350
+        },
+        "F1_06": {
+          "twin": 0.1183,
+          "hybrid": 0.0878,
+          "n": 1350
+        },
+        "F1_07": {
+          "twin": 0.1115,
+          "hybrid": 0.0785,
+          "n": 1350
+        },
+        "F1_08": {
+          "twin": 0.118,
+          "hybrid": 0.1043,
+          "n": 1350
+        },
+        "F1_09": {
+          "twin": 0.0635,
+          "hybrid": 0.0615,
+          "n": 1350
+        },
+        "F1_10": {
+          "twin": 0.051,
+          "hybrid": 0.0484,
+          "n": 1350
+        },
+        "F2_04": {
+          "twin": 0.402,
+          "hybrid": 0.0485,
+          "n": 1350
+        },
+        "F2_05": {
+          "twin": 0.1697,
+          "hybrid": 0.0492,
+          "n": 1350
+        },
+        "F2_06": {
+          "twin": 0.0894,
+          "hybrid": 0.0514,
+          "n": 1350
+        },
+        "F2_07": {
+          "twin": 0.0953,
+          "hybrid": 0.0446,
+          "n": 1350
+        },
+        "F2_08": {
+          "twin": 0.0556,
+          "hybrid": 0.0454,
+          "n": 1350
+        },
+        "F2_09": {
+          "twin": 0.0427,
+          "hybrid": 0.0466,
+          "n": 1350
+        },
+        "F2_10": {
+          "twin": 0.0419,
+          "hybrid": 0.0394,
+          "n": 1350
+        }
+      }
+    },
+    "boosting": {
+      "twin_rmse": 0.1832,
+      "hybrid_rmse": 0.0683,
+      "change_pct": -62.7,
+      "per_group": {
+        "F1_04": {
+          "twin": 0.415,
+          "hybrid": 0.0894,
+          "n": 1350
+        },
+        "F1_05": {
+          "twin": 0.1904,
+          "hybrid": 0.109,
+          "n": 1350
+        },
+        "F1_06": {
+          "twin": 0.1183,
+          "hybrid": 0.0842,
+          "n": 1350
+        },
+        "F1_07": {
+          "twin": 0.1115,
+          "hybrid": 0.0757,
+          "n": 1350
+        },
+        "F1_08": {
+          "twin": 0.118,
+          "hybrid": 0.1043,
+          "n": 1350
+        },
+        "F1_09": {
+          "twin": 0.0635,
+          "hybrid": 0.0642,
+          "n": 1350
+        },
+        "F1_10": {
+          "twin": 0.051,
+          "hybrid": 0.0471,
+          "n": 1350
+        },
+        "F2_04": {
+          "twin": 0.402,
+          "hybrid": 0.0488,
+          "n": 1350
+        },
+        "F2_05": {
+          "twin": 0.1697,
+          "hybrid": 0.0493,
+          "n": 1350
+        },
+        "F2_06": {
+          "twin": 0.0894,
+          "hybrid": 0.0513,
+          "n": 1350
+        },
+        "F2_07": {
+          "twin": 0.0953,
+          "hybrid": 0.043,
+          "n": 1350
+        },
+        "F2_08": {
+          "twin": 0.0556,
+          "hybrid": 0.0484,
+          "n": 1350
+        },
+        "F2_09": {
+          "twin": 0.0427,
+          "hybrid": 0.0481,
+          "n": 1350
+        },
+        "F2_10": {
+          "twin": 0.0419,
+          "hybrid": 0.0388,
+          "n": 1350
+        }
+      }
+    }
+  },
+  "decision": {
+    "test": "leave_one_field_out",
+    "best_model": "boosting",
+    "adopted": false,
+    "reason": "beats the twin (0.068 vs 0.183) but not a no-physics climatology (0.068): the observations carry no crop signal to learn from (uncalibrated imagery?), so the correction would only learn the sensor's flaw; the twin stays physics-only"
+  }
+}

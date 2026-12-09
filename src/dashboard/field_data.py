@@ -141,6 +141,25 @@ def render() -> None:
                 st.dataframe(pd.DataFrame(yc["samples"])[["observed_t_ha", "predicted_t_ha"]],
                              hide_index=True, use_container_width=True)
         with st.container(border=True):
+            st.subheader("Satellite (Sentinel-2)")
+            st.caption("Free 10 m imagery every ~5 days fills the gaps between drone flights. Clouds are masked; "
+                       "the satellite-drone NDVI bias is tracked and removed.")
+            if st.button("Fetch the newest clear scene", icon=":material/satellite_alt:", key="s2_go"):
+                with st.spinner("Searching and reading Sentinel-2 (about a minute)..."):
+                    try:
+                        st.session_state["s2_result"] = _post("/twin/sentinel2", {}, timeout=300)
+                    except Exception as e:
+                        st.session_state["s2_result"] = {"assimilated": False, "reason": str(e)}
+            r = st.session_state.get("s2_result")
+            if r:
+                if r.get("assimilated"):
+                    st.success(f"{r['date']}: {r['clear_fraction'] * 100:.0f}% of the field clear, scene NDVI "
+                               f"{r['ndvi_mean_scene']:.2f}, bias removed {r['bias_removed']:+.3f}. Twin NDVI "
+                               f"uncertainty {r['twin_sd_before']:.3f} → {r['twin_sd_after']:.3f}.",
+                               icon=":material/check_circle:")
+                else:
+                    st.warning(r.get("reason", "Not assimilated"))
+        with st.container(border=True):
             st.subheader("Field sensors")
             try:
                 sensors = _get("/sensors", timeout=5)["sensors"]

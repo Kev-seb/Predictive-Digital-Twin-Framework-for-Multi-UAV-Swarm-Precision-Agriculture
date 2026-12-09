@@ -13,7 +13,9 @@ mappings are standard agronomic anchors and must be re-fitted to local data:
   of leaf area affected (0, <1, 1-5, 6-25, 26-50, >50 %).
 * Water depth (cm, field water tube; negative = below the soil surface, as in
   alternate wetting and drying): ponded water fills the top of the twin's
-  moisture scale, a falling water table empties the bottom.
+  moisture scale; below the surface the root zone's saturation falls 0.15 per
+  15 cm, so the AWD "safe" threshold of -15 cm is where the crop model's
+  drought stress begins (saturation 0.85) and wilting (0.55) is near -45 cm.
 * Soil moisture (volumetric %): ~50 % is saturation for puddled paddy soil.
 * Yield (t/ha): not assimilated; used to check the twin's harvest forecast.
 """
@@ -40,7 +42,7 @@ SPAD_CRITICAL = 35.0
 LEAF_N_SUFFICIENT_PCT = 2.8
 SES_AREA = [(0, 0.0), (1, 0.005), (3, 0.03), (5, 0.155), (7, 0.38), (9, 0.75)]
 FULL_DEPTH_CM = 6.0          # PaddyParams.moisture_full_depth_mm / 10
-DRY_TABLE_CM = -25.0         # water table at which the root zone is taken as dry
+SAT_PER_CM = 0.01            # root-zone saturation lost per cm the water table falls
 SATURATION_VWC_PCT = 50.0
 
 # Error variance of each converted reading on the twin's 0-1 scale: the
@@ -70,7 +72,7 @@ def convert(kind: str, value: float) -> Optional[Converted]:
         if v >= 0:
             m = 0.6 + 0.4 * min(v / FULL_DEPTH_CM, 1.0)
         else:
-            m = 0.6 * max(0.0, 1.0 - v / DRY_TABLE_CM)
+            m = 0.6 * max(0.0, 1.0 + SAT_PER_CM * v)
         return Converted("moisture", float(m), OBS_VAR[kind])
     if kind == "soil_vwc_pct":
         return Converted("moisture", float(np.clip(0.6 * v / SATURATION_VWC_PCT, 0, 0.6)), OBS_VAR[kind])
