@@ -271,8 +271,8 @@ def apply_ai_inference_and_hud(frame: np.ndarray, telemetry: Dict[str, Any], sha
             cv2.putText(out, "SPRAY ON", (cx - 33, h - 23), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 0, 255), 1, cv2.LINE_AA)
 
     # Watermark / Camera Mode indicator
-    source_label = "PROC-NDVI FEED" if ndvi_map is not None else "PROC-CROP FEED"
-    if camera_source == "Local Webcam":
+    source_label = "PROC-NDVI FEED" if shared_state.get("NDVI_MAP") is not None else "PROC-CROP FEED"
+    if shared_state.get("CAMERA_SOURCE") == "Local Webcam":
         source_label = "WEBCAM FEED"
     cv2.putText(out, source_label, (w - 110, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (150, 150, 150), 1, cv2.LINE_AA)
 

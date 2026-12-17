@@ -1,0 +1,218 @@
+{
+  "samples": 18900,
+  "flights": 14,
+  "features": [
+    "pred",
+    "var",
+    "gap_days",
+    "gdd",
+    "temp_mean",
+    "rain_sum"
+  ],
+  "leave_one_field_out": {
+    "baselines": {
+      "constant_bias_rmse": 0.0944,
+      "climatology_rmse": 0.1249
+    },
+    "ridge": {
+      "twin_rmse": 0.0811,
+      "hybrid_rmse": 0.0928,
+      "change_pct": 14.5,
+      "per_group": {
+        "F1": {
+          "twin": 0.0925,
+          "hybrid": 0.1044,
+          "n": 9450
+        },
+        "F2": {
+          "twin": 0.0677,
+          "hybrid": 0.0796,
+          "n": 9450
+        }
+      }
+    },
+    "boosting": {
+      "twin_rmse": 0.0811,
+      "hybrid_rmse": 0.0916,
+      "change_pct": 12.9,
+      "per_group": {
+        "F1": {
+          "twin": 0.0925,
+          "hybrid": 0.1018,
+          "n": 9450
+        },
+        "F2": {
+          "twin": 0.0677,
+          "hybrid": 0.0801,
+          "n": 9450
+        }
+      }
+    }
+  },
+  "leave_one_flight_out": {
+    "baselines": {
+      "constant_bias_rmse": 0.0833,
+      "climatology_rmse": 0.1264
+    },
+    "ridge": {
+      "twin_rmse": 0.0811,
+      "hybrid_rmse": 0.089,
+      "change_pct": 9.8,
+      "per_group": {
+        "F1_04": {
+          "twin": 0.0862,
+          "hybrid": 0.07,
+          "n": 1350
+        },
+        "F1_05": {
+          "twin": 0.1064,
+          "hybrid": 0.0924,
+          "n": 1350
+        },
+        "F1_06": {
+          "twin": 0.0748,
+          "hybrid": 0.0811,
+          "n": 1350
+        },
+        "F1_07": {
+          "twin": 0.0807,
+          "hybrid": 0.0789,
+          "n": 1350
+        },
+        "F1_08": {
+          "twin": 0.1085,
+          "hybrid": 0.115,
+          "n": 1350
+        },
+        "F1_09": {
+          "twin": 0.0704,
+          "hybrid": 0.1211,
+          "n": 1350
+        },
+        "F1_10": {
+          "twin": 0.1112,
+          "hybrid": 0.1418,
+          "n": 1350
+        },
+        "F2_04": {
+          "twin": 0.0534,
+          "hybrid": 0.0269,
+          "n": 1350
+        },
+        "F2_05": {
+          "twin": 0.037,
+          "hybrid": 0.0464,
+          "n": 1350
+        },
+        "F2_06": {
+          "twin": 0.0284,
+          "hybrid": 0.0246,
+          "n": 1350
+        },
+        "F2_07": {
+          "twin": 0.0257,
+          "hybrid": 0.0285,
+          "n": 1350
+        },
+        "F2_08": {
+          "twin": 0.0671,
+          "hybrid": 0.0628,
+          "n": 1350
+        },
+        "F2_09": {
+          "twin": 0.1265,
+          "hybrid": 0.1017,
+          "n": 1350
+        },
+        "F2_10": {
+          "twin": 0.0768,
+          "hybrid": 0.1347,
+          "n": 1350
+        }
+      }
+    },
+    "boosting": {
+      "twin_rmse": 0.0811,
+      "hybrid_rmse": 0.0914,
+      "change_pct": 12.7,
+      "per_group": {
+        "F1_04": {
+          "twin": 0.0862,
+          "hybrid": 0.0682,
+          "n": 1350
+        },
+        "F1_05": {
+          "twin": 0.1064,
+          "hybrid": 0.0961,
+          "n": 1350
+        },
+        "F1_06": {
+          "twin": 0.0748,
+          "hybrid": 0.0705,
+          "n": 1350
+        },
+        "F1_07": {
+          "twin": 0.0807,
+          "hybrid": 0.0762,
+          "n": 1350
+        },
+        "F1_08": {
+          "twin": 0.1085,
+          "hybrid": 0.1176,
+          "n": 1350
+        },
+        "F1_09": {
+          "twin": 0.0704,
+          "hybrid": 0.1159,
+          "n": 1350
+        },
+        "F1_10": {
+          "twin": 0.1112,
+          "hybrid": 0.1401,
+          "n": 1350
+        },
+        "F2_04": {
+          "twin": 0.0534,
+          "hybrid": 0.0246,
+          "n": 1350
+        },
+        "F2_05": {
+          "twin": 0.037,
+          "hybrid": 0.0336,
+          "n": 1350
+        },
+        "F2_06": {
+          "twin": 0.0284,
+          "hybrid": 0.0299,
+          "n": 1350
+        },
+        "F2_07": {
+          "twin": 0.0257,
+          "hybrid": 0.024,
+          "n": 1350
+        },
+        "F2_08": {
+          "twin": 0.0671,
+          "hybrid": 0.0694,
+          "n": 1350
+        },
+        "F2_09": {
+          "twin": 0.1265,
+          "hybrid": 0.1274,
+          "n": 1350
+        },
+        "F2_10": {
+          "twin": 0.0768,
+          "hybrid": 0.145,
+          "n": 1350
+        }
+      }
+    }
+  },
+  "decision": {
+    "test": "leave_one_field_out",
+    "best_model": "boosting",
+    "adopted": false,
+    "reason": "does not lower forecast RMSE on unseen data by more than 2%; the twin stays physics-only"
+  }
+}

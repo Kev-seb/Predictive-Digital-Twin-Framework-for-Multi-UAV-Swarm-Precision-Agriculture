@@ -1,0 +1,266 @@
+{
+  "window_days": 6,
+  "min_clear": 0.5,
+  "pairs": [
+    {
+      "field": "F1",
+      "flight": "F1_03",
+      "date": "2025-08-16",
+      "stage": "Vegetative",
+      "drone_raw": 0.1966,
+      "drone_dji": 0.8566,
+      "s2": null
+    },
+    {
+      "field": "F1",
+      "flight": "F1_04",
+      "date": "2025-09-06",
+      "stage": "Vegetative",
+      "drone_raw": 0.2029,
+      "drone_dji": 0.8891,
+      "s2": {
+        "scene": "S2C_44QMD_20250906_0_L2A",
+        "date": "2025-09-06",
+        "clear": 1.0,
+        "ndvi_median": 0.8761,
+        "ndvi_p90": 0.912,
+        "gap_days": 0
+      }
+    },
+    {
+      "field": "F1",
+      "flight": "F1_05",
+      "date": "2025-09-27",
+      "stage": "Booting",
+      "drone_raw": 0.2064,
+      "drone_dji": 0.8814,
+      "s2": {
+        "scene": "S2A_44QMD_20250928_0_L2A",
+        "date": "2025-09-28",
+        "clear": 0.985,
+        "ndvi_median": 0.7814,
+        "ndvi_p90": 0.8134,
+        "gap_days": 1
+      }
+    },
+    {
+      "field": "F1",
+      "flight": "F1_06",
+      "date": "2025-10-04",
+      "stage": "Booting",
+      "drone_raw": 0.2069,
+      "drone_dji": 0.8908,
+      "s2": {
+        "scene": "S2C_44QMD_20251006_0_L2A",
+        "date": "2025-10-06",
+        "clear": 1.0,
+        "ndvi_median": 0.8411,
+        "ndvi_p90": 0.8687,
+        "gap_days": 2
+      }
+    },
+    {
+      "field": "F1",
+      "flight": "F1_07",
+      "date": "2025-10-11",
+      "stage": "Flowering",
+      "drone_raw": 0.1934,
+      "drone_dji": 0.8806,
+      "s2": {
+        "scene": "S2C_44QMD_20251006_0_L2A",
+        "date": "2025-10-06",
+        "clear": 1.0,
+        "ndvi_median": 0.8411,
+        "ndvi_p90": 0.8687,
+        "gap_days": -5
+      }
+    },
+    {
+      "field": "F1",
+      "flight": "F1_08",
+      "date": "2025-10-21",
+      "stage": "Flowering",
+      "drone_raw": 0.2011,
+      "drone_dji": 0.8622,
+      "s2": {
+        "scene": "S2A_44QMD_20251018_1_L2A",
+        "date": "2025-10-18",
+        "clear": 0.976,
+        "ndvi_median": 0.7849,
+        "ndvi_p90": 0.8111,
+        "gap_days": -3
+      }
+    },
+    {
+      "field": "F1",
+      "flight": "F1_09",
+      "date": "2025-11-08",
+      "stage": "Mature",
+      "drone_raw": 0.2154,
+      "drone_dji": 0.693,
+      "s2": {
+        "scene": "S2A_44QMD_20251107_0_L2A",
+        "date": "2025-11-07",
+        "clear": 1.0,
+        "ndvi_median": 0.7616,
+        "ndvi_p90": 0.8261,
+        "gap_days": -1
+      }
+    },
+    {
+      "field": "F1",
+      "flight": "F1_10",
+      "date": "2025-11-15",
+      "stage": "Mature",
+      "drone_raw": 0.1947,
+      "drone_dji": 0.5625,
+      "s2": {
+        "scene": "S2C_44QMD_20251115_0_L2A",
+        "date": "2025-11-15",
+        "clear": 1.0,
+        "ndvi_median": 0.6308,
+        "ndvi_p90": 0.7485,
+        "gap_days": 0
+      }
+    },
+    {
+      "field": "F2",
+      "flight": "F2_03",
+      "date": "2025-08-16",
+      "stage": "Vegetative",
+      "drone_raw": 0.191,
+      "drone_dji": 0.8443,
+      "s2": null
+    },
+    {
+      "field": "F2",
+      "flight": "F2_04",
+      "date": "2025-09-06",
+      "stage": "Vegetative",
+      "drone_raw": 0.1998,
+      "drone_dji": 0.8756,
+      "s2": {
+        "scene": "S2C_44QMD_20250906_0_L2A",
+        "date": "2025-09-06",
+        "clear": 1.0,
+        "ndvi_median": 0.887,
+        "ndvi_p90": 0.9133,
+        "gap_days": 0
+      }
+    },
+    {
+      "field": "F2",
+      "flight": "F2_05",
+      "date": "2025-09-27",
+      "stage": "Booting",
+      "drone_raw": 0.1906,
+      "drone_dji": 0.8886,
+      "s2": {
+        "scene": "S2A_44QMD_20250928_0_L2A",
+        "date": "2025-09-28",
+        "clear": 1.0,
+        "ndvi_median": 0.7962,
+        "ndvi_p90": 0.8196,
+        "gap_days": 1
+      }
+    },
+    {
+      "field": "F2",
+      "flight": "F2_06",
+      "date": "2025-10-04",
+      "stage": "Booting",
+      "drone_raw": 0.2109,
+      "drone_dji": 0.8939,
+      "s2": {
+        "scene": "S2C_44QMD_20251006_0_L2A",
+        "date": "2025-10-06",
+        "clear": 1.0,
+        "ndvi_median": 0.8494,
+        "ndvi_p90": 0.8688,
+        "gap_days": 2
+      }
+    },
+    {
+      "field": "F2",
+      "flight": "F2_07",
+      "date": "2025-10-11",
+      "stage": "Flowering",
+      "drone_raw": 0.19,
+      "drone_dji": 0.8845,
+      "s2": {
+        "scene": "S2C_44QMD_20251006_0_L2A",
+        "date": "2025-10-06",
+        "clear": 1.0,
+        "ndvi_median": 0.8494,
+        "ndvi_p90": 0.8688,
+        "gap_days": -5
+      }
+    },
+    {
+      "field": "F2",
+      "flight": "F2_08",
+      "date": "2025-10-21",
+      "stage": "Flowering",
+      "drone_raw": 0.2223,
+      "drone_dji": 0.879,
+      "s2": {
+        "scene": "S2A_44QMD_20251018_1_L2A",
+        "date": "2025-10-18",
+        "clear": 1.0,
+        "ndvi_median": 0.7942,
+        "ndvi_p90": 0.815,
+        "gap_days": -3
+      }
+    },
+    {
+      "field": "F2",
+      "flight": "F2_09",
+      "date": "2025-11-08",
+      "stage": "Mature",
+      "drone_raw": 0.1938,
+      "drone_dji": 0.7693,
+      "s2": {
+        "scene": "S2A_44QMD_20251107_0_L2A",
+        "date": "2025-11-07",
+        "clear": 1.0,
+        "ndvi_median": 0.7763,
+        "ndvi_p90": 0.8182,
+        "gap_days": -1
+      }
+    },
+    {
+      "field": "F2",
+      "flight": "F2_10",
+      "date": "2025-11-15",
+      "stage": "Mature",
+      "drone_raw": 0.1912,
+      "drone_dji": 0.6689,
+      "s2": {
+        "scene": "S2C_44QMD_20251115_0_L2A",
+        "date": "2025-11-15",
+        "clear": 1.0,
+        "ndvi_median": 0.6459,
+        "ndvi_p90": 0.7076,
+        "gap_days": 0
+      }
+    }
+  ],
+  "raw_vs_s2": {
+    "n": 14,
+    "bias": -0.5926,
+    "rmse": 0.597,
+    "mae": 0.5926,
+    "r": 0.197,
+    "drone_range": 0.032,
+    "s2_range": 0.256
+  },
+  "dji_vs_s2": {
+    "n": 14,
+    "bias": 0.0289,
+    "rmse": 0.0593,
+    "mae": 0.051,
+    "r": 0.878,
+    "drone_range": 0.331,
+    "s2_range": 0.256
+  }
+}

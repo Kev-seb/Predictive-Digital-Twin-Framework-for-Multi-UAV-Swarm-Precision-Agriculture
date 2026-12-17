@@ -50,6 +50,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 STAGES = ("Nursery", "Vegetative", "Booting", "Flowering", "Mature")
+ROUTINE_N_GDD = [350.0, 950.0]     # ~3 weeks after transplanting (tillering), ~panicle initiation
 
 
 @dataclass
@@ -92,6 +93,11 @@ class PaddyParams:
     n_leach_per_mm_perc: float = 0.0004
     n_sufficient: float = 0.35
     n_topdress: float = 0.25
+    # Routine farmer top-dressing at these thermal times (GDD after transplanting), whole field.
+    # Empty = none (the app's default: N is managed through the twin's recommendations). The real-flight
+    # replay uses ROUTINE_N_GDD, the usual split for transplanted rice: active tillering and panicle
+    # initiation (the basal dose is the starting nitrogen).
+    routine_n_gdd: List[float] = field(default_factory=list)
 
     # --- disease
     r_max_per_day: float = 0.20      # apparent infection rate under ideal conditions
@@ -106,6 +112,11 @@ class PaddyParams:
         # Adult-plant resistance lowers susceptibility after flowering.
         "Nursery": 0.6, "Vegetative": 0.9, "Booting": 1.0, "Flowering": 0.8, "Mature": 0.3})
     fungicide_kill: float = 0.7
+    # "humidity": daily suitability from mean temperature and RH (calibrated default).
+    # "wetness": the blast infection index from leaf-wetness hours (disease_risk.py);
+    # switch once r_max is re-fitted to local disease-progress records.
+    disease_driver: str = "humidity"
+    rain_washoff_mm: float = 10.0          # rain above 5 mm on the spray day washes product off: x exp(-(rain-5)/10)
     fungicide_protection_halflife_days: float = 5.0
     fungus_damage_weight: float = 0.7
 
@@ -260,12 +271,15 @@ class PaddyFieldSimulator:
         st.scalars["days_since_irrigation"] += 1.0
         if p.irrigation_interval_days > 0 and \
                 st.scalars["days_since_irrigation"] >= p.irrigation_interval_days and stage != "Mature":
-            inflow += np.maximum(p.irrigation_refill_mm - h, 0.0)
+            topup = np.maximum(p.irrigation_refill_mm - h, 0.0)
+            inflow += topup
+            st.scalars["irrigation_mm"] = st.scalars.get("irrigation_mm", 0.0) + float(topup.mean())
             st.scalars["days_since_irrigation"] = 0.0
             logs.append(f"Canal irrigation turn: field topped up to {p.irrigation_refill_mm:.0f} mm.")
         pi = zone_mask("Precision Irrigation")
         if pi.any():
             inflow += pi * p.precision_irrigation_mm
+            st.scalars["irrigation_mm"] = st.scalars.get("irrigation_mm", 0.0) + float((pi * p.precision_irrigation_mm).mean())
             logs.append(f"Precision irrigation applied to {self._zone_list(interventions, 'Precision Irrigation')}.")
 
         et0 = float(weather.get("et0", p.et0_default_mm * (0.7 if rain > 1.0 else 1.0)))
@@ -296,6 +310,11 @@ class PaddyFieldSimulator:
         if nt.any():
             m["nitrogen"] = np.clip(m["nitrogen"] + nt * p.n_topdress, 0.0, 1.0).astype(np.float32)
             logs.append(f"Nitrogen top-dress applied to {self._zone_list(interventions, 'Nutrient Top-Dress')}.")
+        done = int(st.scalars.get("routine_n_done", 0))
+        if done < len(p.routine_n_gdd) and st.scalars.get("gdd", 0.0) >= sorted(p.routine_n_gdd)[done]:
+            m["nitrogen"] = np.clip(m["nitrogen"] + p.n_topdress, 0.0, 1.0).astype(np.float32)
+            st.scalars["routine_n_done"] = done + 1
+            logs.append("Routine nitrogen top-dress (farmer practice) on the whole field.")
         f_n = np.clip(m["nitrogen"] / p.n_sufficient, 0.4, 1.0)
 
         # ---------------- disease
@@ -303,11 +322,19 @@ class PaddyFieldSimulator:
         prot = st.aux["protection"]
         spray = zone_mask("Fungicide Spray")
         if spray.any():
+            if rain > 5.0:      # a heavy shower on the spray day washes much of the product off
+                spray = spray * math.exp(-(rain - 5.0) / max(p.rain_washoff_mm, 1e-6))
+                logs.append(f"{rain:.0f} mm of rain on the spray day washed off part of the fungicide.")
             fung = fung * (1.0 - p.fungicide_kill * spray)
             prot = np.maximum(prot, spray)
             logs.append(f"Fungicide applied to {self._zone_list(interventions, 'Fungicide Spray')}.")
-        suit = math.exp(-((temp - p.t_opt_c) ** 2) / (2 * p.t_sd_c ** 2)) * \
-            float(np.clip((rh - p.rh_onset) / (p.rh_full - p.rh_onset), 0.0, 1.0))
+        if p.disease_driver == "wetness":
+            from src.twin_core.disease_risk import DISEASES, infection_index, with_wetness
+            ww = with_wetness(weather)
+            suit = infection_index(DISEASES[0], float(ww["wet_hours"]), float(ww["wet_temp"]))
+        else:
+            suit = math.exp(-((temp - p.t_opt_c) ** 2) / (2 * p.t_sd_c ** 2)) * \
+                float(np.clip((rh - p.rh_onset) / (p.rh_full - p.rh_onset), 0.0, 1.0))
         r = p.r_max_per_day * suit * p.stage_susceptibility.get(stage, 0.8) * (1.0 - 0.9 * prot)
         fung = fung + r * fung * (1.0 - fung / p.max_severity)
         fung = self._spread(fung, wind, wind_dir)
@@ -344,13 +371,19 @@ class PaddyFieldSimulator:
     def _zones_mask(self, interventions: List[Dict[str, Any]], kind: str) -> np.ndarray:
         mask = np.zeros(self.zone_labels.shape, dtype=np.float32)
         for iv in interventions:
-            if iv.get("type") == kind:
+            if iv.get("type") != kind:
+                continue
+            if iv.get("coverage") is not None:      # an as-applied map: dose fraction per cell
+                cov = np.asarray(iv["coverage"], dtype=np.float32)
+                if cov.shape == mask.shape:
+                    mask = np.maximum(mask, np.clip(cov, 0.0, 1.0))
+            elif iv.get("zone_id") is not None:
                 mask[self.zone_labels == int(iv["zone_id"])] = 1.0
         return mask
 
     def _zone_list(self, interventions, kind) -> str:
-        return ", ".join(self.zone_names.get(int(i["zone_id"]), str(i["zone_id"]))
-                         for i in interventions if i.get("type") == kind)
+        return ", ".join(self.zone_names.get(int(i["zone_id"]), str(i["zone_id"])) if i.get("zone_id") is not None
+                         else "the as-applied area" for i in interventions if i.get("type") == kind)
 
     def _spread(self, fung: np.ndarray, wind_kmh: float, wind_dir_deg: float) -> np.ndarray:
         """Spore diffusion + upwind advection, explicit with stable sub-steps."""

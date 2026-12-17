@@ -56,6 +56,16 @@ SENSOR_NOISE: Dict[str, Dict[str, float]] = {
 }
 DEFAULT_OBS_VAR = 0.01
 
+# Spatial correlation length (m) of each layer's error, for spreading a
+# partial-coverage observation into the unobserved cells next to it. Layers
+# not listed are not spread. In the OSSE (research/11_validate_spatial_spread.py,
+# west half observed, error on the 15 m band east of it) NDVI improved by ~1.6 %
+# at L = 10 m, while moisture got worse at every L from 5 to 25 m (its errors
+# come from local leaky patches, not smooth trends), so moisture is left out.
+# Re-fit on the variogram of real innovations before adding layers.
+CORR_LENGTH_M: Dict[str, float] = {"ndvi": 10.0}
+RHO_MIN = 0.05           # correlation below which an unobserved cell is left alone
+
 # Innovations beyond this many standard deviations trigger adaptive inflation.
 INFLATION_SIGMA = 3.0
 
@@ -171,7 +181,73 @@ def assimilate_grid(
     if observed.shape != state.grid.shape:
         observed = _resample_to(observed, state.grid.shape)
     r = observation_variance(source, layer, obs_var)
-    return kalman_update(state, layer, observed, np.float32(r))
+    result = kalman_update(state, layer, observed, np.float32(r))
+    spread_to_unobserved(state, layer, result)
+    return result
+
+
+def spread_to_unobserved(state: FieldState, layer: str, result: "AssimilationResult",
+                         length_m: Optional[float] = None) -> int:
+    """
+    Localised update of the cells an observation did not cover (cloud, a
+    partial flight, the edge of a satellite scene).
+
+    The background error is taken as spatially correlated with an isotropic
+    Gaussian correlation rho(d) = exp(-d^2 / 2L^2) (L = ``CORR_LENGTH_M``). For
+    an unobserved cell u, the nearby observed cells' increments K*d are
+    averaged with the same Gaussian weights (normalised convolution), and u
+    receives rho_u times that average, scaled to its own spread:
+
+        x_u += rho_u * sqrt(P_u / P_o) * <K d>      P_u *= 1 - rho_u^2 <K>
+
+    with rho_u the correlation to the nearest observed cell and P_o the
+    observed cells' prior variance. This is optimal interpolation with
+    Gaspari-Cohn-like localisation, simplified to stay O(grid) per update.
+    Returns the number of cells updated.
+    """
+    from scipy.ndimage import distance_transform_edt, gaussian_filter
+
+    det = result.detail
+    if not det or result.cells_updated == 0:
+        return 0
+    valid = det["valid"]
+    if valid.all():
+        return 0
+    L = float(length_m or CORR_LENGTH_M.get(layer, 0.0))
+    if L <= 0:
+        return 0
+    cell = state.grid.cell_size_m
+    sigma = L / cell
+    p_obs = np.zeros(valid.shape)
+    p_obs[valid] = det["p_obs"]
+    gain = np.zeros(valid.shape)
+    gain[valid] = det["p_obs"] / (det["p_obs"] + det["r"])
+    inc = np.zeros(valid.shape)
+    inc[valid] = gain[valid] * det["innovation"]
+    w = gaussian_filter(valid.astype(np.float64), sigma, mode="constant")
+    ok = (~valid) & (w > 1e-9)
+    if not ok.any():
+        return 0
+    mean_inc = np.zeros(valid.shape)
+    mean_k = np.zeros(valid.shape)
+    mean_p = np.zeros(valid.shape)
+    mean_inc[ok] = (gaussian_filter(inc, sigma, mode="constant")[ok] / w[ok])
+    mean_k[ok] = (gaussian_filter(gain, sigma, mode="constant")[ok] / w[ok])
+    mean_p[ok] = (gaussian_filter(p_obs, sigma, mode="constant")[ok] / w[ok])
+    d = distance_transform_edt(~valid) * cell
+    rho = np.exp(-d ** 2 / (2 * L * L))
+    ok &= rho > RHO_MIN
+    if not ok.any():
+        return 0
+    x, p = state.mean[layer], state.var[layer]
+    scale = np.sqrt(p[ok] / np.maximum(mean_p[ok], 1e-9))
+    x[ok] = x[ok] + (rho[ok] * np.clip(scale, 0.0, 3.0) * mean_inc[ok]).astype(np.float32)
+    p[ok] = (p[ok] * (1.0 - rho[ok] ** 2 * mean_k[ok])).astype(np.float32)
+    lo, hi = LAYER_BOUNDS[layer]
+    np.clip(x, lo, hi, out=x)
+    np.clip(p, 1e-6, 1.0, out=p)
+    result.cross["spread_cells"] = float(ok.sum())
+    return int(ok.sum())
 
 
 def assimilate_point(

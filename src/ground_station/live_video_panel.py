@@ -46,6 +46,9 @@ def render_live_video_panel(controller) -> None:
                 use_container_width=True,
                 caption=f"Live Field AI  ·  {annotated.shape[1]}×{annotated.shape[0]}",
             )
+        elif _last_mission_frame() is not None:
+            img, cap = _last_mission_frame()
+            frame_placeholder.image(img, channels="RGB", use_container_width=True, caption=cap)
         else:
             # Show placeholder
             placeholder_img = _make_placeholder_frame()
@@ -80,6 +83,28 @@ def render_live_video_panel(controller) -> None:
             st.caption(f"Conf: {result.meta.confidence:.0%}")
             if result.meta.low_confidence_reason:
                 st.warning(result.meta.low_confidence_reason, icon="⚠️")
+
+
+def _last_mission_frame():
+    """Last annotated frame of the most recent recorded mission (shown when no phone is streaming)."""
+    try:
+        from src.mission import mission_database as db
+        for m in db.list_missions(limit=30):
+            if m.get("status") != "completed":
+                continue
+            obs = [o for o in db.get_observations(m["id"], limit=500) if o.get("frame_annotated_path")]
+            for o in reversed(obs):
+                from pathlib import Path
+                p = Path(o["frame_annotated_path"])
+                if not p.is_absolute() and not p.exists():
+                    p = db.DB_PATH.parent / m["id"] / p
+                img = cv2.imread(str(p))
+                if img is not None:
+                    return (cv2.cvtColor(img, cv2.COLOR_BGR2RGB),
+                            f"Last recorded mission: {m.get('name', 'Mission')} · frame {o.get('sequence_num')}")
+    except Exception:
+        return None
+    return None
 
 
 def _make_placeholder_frame(w: int = 640, h: int = 360) -> np.ndarray:
