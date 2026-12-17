@@ -45,7 +45,7 @@ import time
 import math
 import asyncio
 import websockets
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer as HTTPServer, BaseHTTPRequestHandler
 
 from src.digital_twin.camera_feed import get_live_camera_frame
 from src.digital_twin.flight_physics import UAVFlightDynamicsSimulator

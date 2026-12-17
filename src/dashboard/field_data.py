@@ -127,6 +127,7 @@ def render() -> None:
                                  hide_index=True, use_container_width=True)
                 for s in res["skipped"]:
                     st.warning(f"Row {s['row'] + 1}: {s['error']}")
+        history_panel(meta.get("rows") or [], kinds)
     with right:
         with st.container(border=True):
             st.subheader("Yield check")
@@ -151,8 +152,19 @@ def render() -> None:
                     except Exception as e:
                         st.session_state["s2_result"] = {"assimilated": False, "reason": str(e)}
             r = st.session_state.get("s2_result")
+            if not r:
+                try:
+                    scenes = _get("/twin/sentinel2", timeout=5).get("scenes") or []
+                except Exception:
+                    scenes = []
+                if scenes:
+                    r = {"assimilated": True, **scenes[-1]}
             if r:
-                if r.get("assimilated"):
+                if r.get("assimilated") and r.get("twin_sd_before") is None:
+                    st.success(f"Last scene {r['date']}: {r['clear_fraction'] * 100:.0f}% of the field clear, "
+                               f"scene NDVI {r['ndvi_mean_scene']:.2f}, bias removed {r['bias_removed']:+.3f}.",
+                               icon=":material/check_circle:")
+                elif r.get("assimilated"):
                     st.success(f"{r['date']}: {r['clear_fraction'] * 100:.0f}% of the field clear, scene NDVI "
                                f"{r['ndvi_mean_scene']:.2f}, bias removed {r['bias_removed']:+.3f}. Twin NDVI "
                                f"uncertainty {r['twin_sd_before']:.3f} → {r['twin_sd_after']:.3f}.",
@@ -181,6 +193,41 @@ def render() -> None:
                     st.line_chart(pd.DataFrame(long), x="t", y="value", color="sensor", height=200)
             if st.button("Refresh", icon=":material/refresh:", key="gt_refresh"):
                 st.rerun()
+
+
+def history_panel(rows: list, kinds: dict) -> None:
+    """Every measurement the twin has received (kept by the API across refreshes and restarts)."""
+    with st.container(border=True):
+        st.subheader("Measurements in the twin")
+        if not rows:
+            st.caption("None yet. Upload a CSV above, or run `python scripts/seed_live_ops.py` for simulated data.")
+            return
+        df = pd.DataFrame([{
+            "Date": r.get("date") or (pd.Timestamp(r["sent_at"], unit="s").strftime("%Y-%m-%d")
+                                     if r.get("sent_at") else ""),
+            "Kind": r.get("kind"), "Value": r.get("value"),
+            "Where": r.get("zone_id") or (f"{r['lat']:.5f}, {r['lon']:.5f}" if r.get("lat") is not None else ""),
+            "Twin layer": (r.get("result") or {}).get("layer", ""),
+            "Twin before": (r.get("result") or {}).get("twin_before"),
+            "Twin after": (r.get("result") or {}).get("twin_after"),
+            "Note": r.get("note") or "",
+        } for r in rows])
+        m = st.columns(3)
+        m[0].metric("Measurements", len(df))
+        m[1].metric("Kinds", df["Kind"].nunique())
+        m[2].metric("Last sent", df["Date"].iloc[-1] or "-")
+        st.dataframe(df.iloc[::-1], hide_index=True, use_container_width=True, height=260)
+        num = df.dropna(subset=["Twin before", "Twin after"])
+        if not num.empty:
+            import plotly.graph_objects as go
+            fig = go.Figure()
+            fig.add_bar(x=num["Kind"] + " #" + num.index.astype(str), y=num["Twin before"], name="Twin before")
+            fig.add_bar(x=num["Kind"] + " #" + num.index.astype(str), y=num["Twin after"], name="Twin after")
+            fig.update_layout(barmode="group", height=240, margin=dict(l=0, r=0, t=24, b=0),
+                              title="How each measurement corrected the twin (layer value)",
+                              paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                              legend=dict(orientation="h", y=-0.3))
+            st.plotly_chart(fig, use_container_width=True)
 
 
 def canopy_panel() -> None:

@@ -411,6 +411,50 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
             ctx["twin"].subscribe(bump)
         return ctx["twin"]
 
+    # ---- live-operations data kept on disk, so a page refresh or an API restart still shows it ----
+    OPS_KEYS = ("ground_truth", "yield_check", "sensors", "s2_scenes", "canopy_saved")
+
+    def grid_sig(twin: DigitalTwin) -> List[float]:
+        g = twin.state.grid
+        return [round(g.origin_lat, 6), round(g.origin_lon, 6), round(g.cell_size_m, 3), g.rows, g.cols]
+
+    def ops_path():
+        if "_ops_path" not in ctx:
+            t = get_twin()
+            ctx["_ops_path"] = (t.storage_dir.parent / "live_ops.json") if t.storage_dir else None
+        return ctx["_ops_path"]
+
+    def save_ops() -> None:
+        p = ops_path()
+        if p is None:
+            return
+        try:
+            import json as _json
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(_json.dumps({k: ctx[k] for k in OPS_KEYS if ctx.get(k) is not None}))
+        except Exception as e:
+            print(f"[DigitalTwinAPI] could not save live-operations data: {e}", flush=True)
+
+    def load_ops() -> None:
+        p = ops_path()
+        if p is None or not p.exists():
+            return
+        try:
+            import json as _json
+            data = _json.loads(p.read_text())
+        except Exception as e:
+            print(f"[DigitalTwinAPI] could not read {p}: {e}", flush=True)
+            return
+        for k in OPS_KEYS:
+            if k in data:
+                ctx[k] = data[k]
+        cs = ctx.get("canopy_saved")
+        twin = get_twin()
+        if cs and cs.get("sig") == grid_sig(twin):
+            ctx["canopy_height"] = {"twin": twin, "grid": np.asarray(cs["grid"], dtype=np.float32),
+                                    "lodging": np.asarray(cs["lodging"], dtype=bool), "report": cs["report"],
+                                    "file": cs["file"]}
+
     def get_virtual() -> VirtualField:
         if ctx["virtual"] is None:
             twin = get_twin()
@@ -717,6 +761,7 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         t = get_twin()
+        load_ops()
         ctx["ue5_snapshot"] = ue5_grids()
         print(f"[DigitalTwinAPI] field={t.field_id} grid={t.state.grid.rows}x{t.state.grid.cols} "
               f"day={t.state.sim_day} -> http://{settings.twin_api_host}:{settings.twin_api_port}/docs",
@@ -1536,9 +1581,15 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
         twin = get_twin()
         out = gt.assimilate(twin, [r.model_dump() for r in batch.rows],
                             harvest_map=lambda t: harvest_map_t_ha(t))
-        ctx.setdefault("ground_truth", []).extend(r.model_dump() for r in batch.rows)
+        sent_at = time.time()
+        ctx.setdefault("ground_truth", []).extend(
+            {**r.model_dump(), "sent_at": sent_at, "result": next(
+                (a for a in out.get("assimilated", []) if a.get("row") == i), None)}
+            for i, r in enumerate(batch.rows))
+        ctx["ground_truth"] = ctx["ground_truth"][-500:]
         if out.get("yield_check"):
             ctx["yield_check"] = out["yield_check"]
+        save_ops()
         return out
 
     @app.get("/twin/ground-truth", summary="Measurements sent so far, and the last yield check")
@@ -1558,7 +1609,9 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
                     "tried": found["tried"]}
         out = s2.assimilate_scene(twin, found["scene"], ctx.setdefault("s2_bias", {}))
         ctx.setdefault("s2_scenes", []).append({k: out.get(k) for k in ("scene", "date", "clear_fraction",
-                                                                       "bias_removed", "ndvi_mean_scene")})
+                                                                       "bias_removed", "ndvi_mean_scene",
+                                                                       "twin_sd_before", "twin_sd_after")})
+        save_ops()
         return {**out, "tried": found["tried"]}
 
     @app.get("/twin/sentinel2", summary="Sentinel-2 scenes assimilated so far")
@@ -1614,6 +1667,10 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
             raise HTTPException(400, f"Could not read the elevation model: {e}")
         ctx["canopy_height"] = {"twin": twin, "grid": grid, "lodging": lodging, "report": rep,
                                 "file": dsm.filename}
+        ctx["canopy_saved"] = {"sig": grid_sig(twin), "file": dsm.filename, "report": rep,
+                               "grid": np.round(grid.astype(np.float64), 3).tolist(),
+                               "lodging": np.asarray(lodging, dtype=bool).tolist()}
+        save_ops()
         ctx["field_version"] = ctx.get("field_version", 0) + 1          # UE5 re-reads the field
         notify_field_listeners()
         return {"file": dsm.filename, **rep, "height_m": np.round(grid.astype(np.float64), 3).tolist()}
@@ -1707,6 +1764,7 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
                                                        "lat": lat, "lon": lon, "readings": [],
                                                        "assimilated_day": None}
         row, col = twin.state.grid.latlon_to_cell(lat, lon)
+        save_ops()
         return {"registered": req.sensor_id, "lat": lat, "lon": lon, "row": int(row), "col": int(col)}
 
     @app.post("/sensors/reading", summary="A sensor reading; assimilated once per twin day per sensor")
@@ -1721,12 +1779,15 @@ def create_app(twin: Optional[DigitalTwin] = None) -> FastAPI:
         # Readings minutes apart share most of their error: assimilate one per twin day,
         # so a chatty sensor does not make the twin over-confident.
         if s["assimilated_day"] == twin.state.sim_day:
+            if len(s["readings"]) % 10 == 0:       # chatty sensors: save every 10th reading
+                save_ops()
             return {"stored": True, "assimilated": False}
         res = gt.assimilate(twin, [{"kind": s["kind"], "value": req.value, "lat": s["lat"], "lon": s["lon"],
                                     "radius_m": 10.0}], source="iot")
         if res["skipped"]:
             raise HTTPException(400, res["skipped"][0]["error"])
         s["assimilated_day"] = twin.state.sim_day
+        save_ops()
         return {"stored": True, "assimilated": True, **res["assimilated"][0]}
 
     @app.get("/sensors", summary="Registered sensors and their recent readings")
